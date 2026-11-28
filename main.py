@@ -20,7 +20,7 @@ from astrbot.api.message_components import Image
 from astrbot.api.star import Context, Star, StarTools
 
 from .drawing import DIRECTIONS, build_request
-from .deepseek import DeepSeek
+from .deepseek import DeepSeek, request_options
 from .menu import Draft, ENTRY, FIELD, HELP, HELP_MARKDOWN, MULTILINE_EDIT, button_payload, field_key, identifiers, markdown_text, parse_draft
 
 from .quota import Budget, group_limit, matching_groups, migrate_groups
@@ -234,7 +234,7 @@ class NovelAIGroupDraw(Star):
         owner = binding.owner
         blocked = identifiers(self.config.get("blocked_users"))
         if (not matching_groups(self.config, owner.group) or dm in blocked or owner.user in blocked or
-                self.bindings.get(owner.platform, owner.bot, dm) != binding):
+                self.bindings.get(owner.platform, dm) != binding):
             raise ValueError("绑定已变化、到期或权限已撤销，请在目标群重新发送 /绑定群。")
 
     async def handle(self, event, group, user, action, body):
@@ -259,7 +259,7 @@ class NovelAIGroupDraw(Star):
         if action == "画图" and body in ("帮助", "help"):
             await self.menu(event, HELP, HELP_MARKDOWN)
             return
-        origin = str(event.unified_msg_origin).split(":", 1)[0]
+        origin = event.get_platform_id()
         bot = str(event.get_self_id() or "")
         mid = getattr(event.message_obj, "message_id", None)
         owner = GroupMember(origin, bot, group, user)
@@ -267,9 +267,9 @@ class NovelAIGroupDraw(Star):
         if not group and not dm:
             raise ValueError("未能核实 QQ 私聊身份。")
         if action in ("绑定群", "绑定码", "解绑群", "当前绑定"):
-            if not bot or not mid:
+            if not origin or not mid or (group and not bot):
                 raise ValueError("缺少机器人或消息标识，请重新发送。")
-            command_id = json.dumps([origin,bot,group,dm or user,str(mid)])
+            command_id = json.dumps([origin,bot if group else "dm",group,dm or user,str(mid)])
             if action == "绑定群":
                 if not group or not matching_groups(self.config, group):
                     raise ValueError("请在白名单群里 @机器人 发送 /绑定群。")
@@ -285,20 +285,20 @@ class NovelAIGroupDraw(Star):
             elif group or body:
                 raise ValueError(f"请私聊单独发送 /{action}。")
             elif action == "解绑群":
-                self.bindings.unbind(origin,bot,dm,command_id)
+                self.bindings.unbind(origin,dm,command_id)
                 await say("已解除当前绑定。")
             elif action == "绑定码":
-                code = self.bindings.pairing_code(origin,bot,dm,command_id)
+                code = self.bindings.pairing_code(origin,dm,command_id)
                 await say(f"请本人在目标群 @机器人发送 /绑定群 {code}，5 分钟内有效。")
             else:
-                binding = self.bindings.get(origin,bot,dm)
+                binding = self.bindings.get(origin,dm)
                 if binding:
                     self.check_binding(binding,dm)
                 await say(f"当前绑定「{self.group_name(binding.owner.group)}」，有效至 {self.expiry(binding.expires)}。"
                           if binding else "当前没有有效绑定。请在目标群发送 /绑定群。")
             return
         if dm:
-            binding = self.bindings.get(origin,bot,dm)
+            binding = self.bindings.get(origin,dm)
             if not binding:
                 raise ValueError("请在目标群发送 /绑定群，有效期 48 小时。已绑定但仍提示时，私聊发送 /绑定码。")
             self.check_binding(binding,dm)
@@ -312,7 +312,7 @@ class NovelAIGroupDraw(Star):
             return
         receipt = (owner.history_owner, group, str(mid or uuid.uuid4()))
         if dm:
-            receipt = (origin, bot, "dm", dm, receipt[-1])
+            receipt = (origin, "dm", dm, receipt[-1])
         now = time.monotonic()
         self.seen = {key: until for key, until in self.seen.items() if until > now}
         if receipt in self.seen:
@@ -407,7 +407,11 @@ class NovelAIGroupDraw(Star):
                 if not mid:
                     raise ValueError("无法取得本条消息标识，请重新发送 DS 指令。")
                 editing = action == "DS整理"
-                prepared = await self.deepseek.prepare(self.config, owner, body, editing, key)
+                body, options = request_options(body)
+                ds_config = {"deepseek_model": self.config.get("deepseek_model"),
+                             "deepseek_api_key": self.config.get("deepseek_api_key"),
+                             "_ds_think": "--思考" in options, "_ds_web": "--联网" in options}
+                prepared = await self.deepseek.prepare(ds_config, owner, body, editing, key)
                 if dm:
                     self.check_binding(binding,dm)
                 if (not self.config.get("deepseek_enabled", False) or not matching_groups(self.config, group)
