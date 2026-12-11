@@ -102,7 +102,7 @@ class Accounts:
     def studio(self, platform, dm, config):
         status,revision = self.status(platform,dm,config)
         if status=="on":
-            return Binding(GroupMember(platform,"studio",dm,dm,True,True),0,revision)
+            return Binding(GroupMember.personal_studio(platform, dm),0,revision)
 
     def activate(self, platform, dm, config, bindings, receipt):
         with self.tx() as db:

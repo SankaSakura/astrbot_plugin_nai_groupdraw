@@ -61,6 +61,7 @@
           "nickname": {
             "type": "string",
             "description": "个人备注（选填）",
+            "hint": "导出个人画室时优先显示此名称；留空时使用已记录的昵称或稳定代号。",
             "default": ""
           },
           "limit": {

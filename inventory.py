@@ -7,10 +7,14 @@ import re
 import shutil
 import tempfile
 import zipfile
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unicodedata import normalize
 
+from .drafts import GroupMember
 from .gallery import Gallery
+from .quota import studio_entries
 
 
 def digest(value):
@@ -18,7 +22,7 @@ def digest(value):
 
 
 def safe_name(value):
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", str(value or "")).strip(" .")[:72]
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", str(value or "")).strip(" .")[:72].rstrip(" .")
     if name.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}:
         name = "_" + name
     return name
@@ -45,16 +49,21 @@ class Inventory:
             db.execute("CREATE TABLE IF NOT EXISTS archive_parts (token TEXT, audience TEXT, job TEXT, expires REAL, "
                        "parts TEXT NOT NULL, PRIMARY KEY(token,audience))")
 
-    def archive_parts(self, token, audience, parts=None, *, job=None):
+    def archive_parts(self, token, audience, parts=None, *, job=None, title=None):
         with self.transaction() as db:
             now = time.time()
             if parts is not None:
                 insert = "INSERT OR IGNORE" if job else "INSERT"
+                plan = {"title": title, "parts": parts} if title else parts
                 db.execute(f"{insert} INTO archive_parts VALUES (?,?,?,?,?)",
-                           (token,audience,job,None if job else now+86400,json.dumps(parts,ensure_ascii=False)))
+                           (token,audience,job,None if job else now+86400,json.dumps(plan,ensure_ascii=False)))
             row = db.execute("SELECT parts FROM archive_parts WHERE token=? AND audience=? AND (expires IS NULL OR expires>?)",
                              (token,audience,now)).fetchone()
-            return json.loads(row[0]) if row else None
+            if not row:
+                return None
+            plan = json.loads(row[0])
+            # Existing buttons keep the v1.25 title and paths from their snapshot.
+            return (None, plan) if isinstance(plan, list) else (plan["title"], plan["parts"])
 
     def observe(self, group_scope, label, member, name=""):
         scope = digest(group_scope)
@@ -115,10 +124,75 @@ class Inventory:
         with self.transaction() as db:
             return db.execute("SELECT member,name FROM gallery_member WHERE scope=?", (scope,)).fetchall()
 
-    def filenames(self, rows, global_export=False):
+    @staticmethod
+    def studio_folders(rows, identities, names, group_names, group_folders, config):
+        # Group and personal galleries can have the same label. Verify both the
+        # typed scope and every image's owner before attributing a flat folder.
+        owners = {}
+        for _, scope, who, private, *_ in rows:
+            owners.setdefault(scope, set()).add((who, private))
+        bases = {}
+        for platform, dm in identities:
+            studio = GroupMember.personal_studio(platform, dm)
+            scope = digest(studio.group_scope)
+            who = digest(dm)
+            if owners.get(scope) != {(who, True)}:
+                continue
+            entries = studio_entries(config.get("groups", []), platform, dm)
+            remarks = {display_name(e.get("nickname"), exclude=(dm,)) for e in entries}
+            remarks.discard("")
+            remark = remarks.pop() if len(remarks) == 1 else ""
+            aliases = group_names.get((platform, dm), set())
+            group_name = next(iter(aliases)) if len(aliases) == 1 else ""
+            name = display_name(remark, names.get((scope, who)), group_name, exclude=(dm,))
+            # Leave room for the ZIP token and page number on byte-limited filesystems.
+            name = name.encode("utf-8")[:144].decode("utf-8", "ignore").rstrip(" .")
+            bases[scope] = "个人画室-" + (name or "用户-" + who[:12])
+
+        def name_key(name):
+            return normalize("NFC", name).casefold()
+
+        counts = Counter(name_key(name) for name in bases.values())
+        reserved = {name_key(folder) for scope,folder in group_folders.items() if scope not in bases}
+        occupied = set(counts) | reserved
+        folders = {}
+        for scope, base in sorted(bases.items()):
+            key = name_key(base)
+            if counts[key] == 1 and key not in reserved:
+                folders[scope] = base
+                continue
+            stem = f"{base}-{scope[:8]}"
+            name = stem
+            suffix = 1
+            while name_key(name) in occupied:
+                suffix += 1
+                name = f"{stem}-{suffix}"
+            folders[scope] = name
+            occupied.add(name_key(name))
+        return folders
+
+    def filenames(self, rows, config, global_export=False):
+        scopes = {r[1] for r in rows}
+        identities = []
+        group_names = {}
         with self.transaction() as db:
             names = {(s,w):n for s,w,n in db.execute("SELECT scope,who,name FROM gallery_member")}
             labels = dict(db.execute("SELECT scope,label FROM gallery_scope"))
+            if any(row[3] for row in rows):
+                # Previous releases recorded stable identities even for frozen
+                # studios and for operators without an explicit studio grant.
+                identities = db.execute("SELECT platform,dm FROM studio UNION SELECT i.platform,i.dm FROM gallery_identity i "
+                                        "WHERE NOT EXISTS (SELECT 1 FROM gallery_route r WHERE r.scope=i.scope)").fetchall()
+                for platform,dm,member,name in db.execute(
+                        "SELECT i.platform,i.dm,m.member,m.name FROM gallery_identity i "
+                        "JOIN gallery_route r ON r.scope=i.scope JOIN gallery_member m ON m.scope=i.scope AND m.who=i.who "
+                        "WHERE m.name<>''"):
+                    alias = display_name(name, exclude=(dm, member))
+                    if alias:
+                        group_names.setdefault((platform,dm), set()).add(alias)
+        group_folders = {s: safe_name(labels.get(s) or "历史图库")+"-"+s[:12] for s in scopes}
+        studios = self.studio_folders(rows, identities, names, group_names, group_folders, config) if identities else {}
+        single_title = studios.get(next(iter(scopes))) if not global_export and len(scopes)==1 else None
         name_map, occupied = {}, {}
         for scope,who in sorted({(r[1],r[2]) for r in rows}):
             base = names.get((scope,who)) or ("成员-"+who[:12] if who else "作者未知")
@@ -138,9 +212,13 @@ class Inventory:
             filename = f"{date}_{stamp%10**9:09d}_{batch[:12]}_{number}"
             if not exact:
                 filename = filename[:-4]+"_文件时间.png"
-            prefix = (safe_name(labels.get(scope) or "历史图库")+"-"+scope[:12]+"/") if global_export else ""
-            result.append((path,prefix+("私聊/" if private else "群聊/")+name+"/"+filename,size))
-        return result
+            if scope in studios:
+                folder = studios[scope]+"/" if global_export else ""
+            else:
+                prefix = group_folders[scope]+"/" if global_export else ""
+                folder = prefix+("私聊/" if private else "群聊/")+name+"/"
+            result.append((path,folder+filename,size))
+        return single_title, result
 
     def pack(self, entries):
         if not entries:

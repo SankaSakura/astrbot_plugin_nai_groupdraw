@@ -17,6 +17,10 @@ class GroupMember:
     private: bool = False
     studio: bool = False
 
+    @classmethod
+    def personal_studio(cls, platform, dm):
+        return cls(platform, "studio", dm, dm, private=True, studio=True)
+
     @property
     def bound_private(self):
         return self.private and not self.studio

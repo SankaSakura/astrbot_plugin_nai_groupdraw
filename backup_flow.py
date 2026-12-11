@@ -67,14 +67,15 @@ class BackupFlow:
             await asyncio.wait_for(refresh(), timeout=4)
         except asyncio.TimeoutError:
             pass
-        return split_parts(self.inventory.filenames(rows, global_export=global_export))
+        title, entries = self.inventory.filenames(rows, self.config, global_export=global_export)
+        return title, split_parts(entries)
 
-    async def send_part(self, event, dm, kind, token, parts, number, authorize, command):
+    async def send_part(self, event, dm, title, token, parts, number, authorize, command):
         api = getattr(getattr(event, "bot", None), "api", None)
         mid = event.message_obj.message_id
         if not api or not mid:
             raise ValueError("未取得 QQ 文件接口或消息标识。")
-        filename = f"{ARCHIVE_TITLES[kind]}-{token}-第{number}包-共{len(parts)}包.zip"
+        filename = f"{title}-{token}-第{number}包-共{len(parts)}包.zip"
         authorize()
         with await asyncio.to_thread(self.inventory.pack, parts[number-1]) as output:
             authorize()
@@ -129,19 +130,22 @@ class BackupFlow:
                 if not match:
                     raise ValueError(f"分包指令无效，请单独发送 /{action}。")
                 token, number = match[1], int(match[2])
-                parts = self.inventory.archive_parts(token, audience)
-                if not parts or number > len(parts):
+                saved = self.inventory.archive_parts(token, audience)
+                if not saved:
+                    raise ValueError(f"分包指令无效或已过期，请重新发送 /{action}。")
+                title, parts = saved
+                if number > len(parts):
                     raise ValueError(f"分包指令无效或已过期，请重新发送 /{action}。")
             else:
                 await asyncio.to_thread(self.inventory.scan, scope)
                 rows = self.inventory.select(scope, who, private)
                 if not rows:
                     raise ValueError("图库是空的。")
-                parts = await self.named_parts(getattr(getattr(event,"bot",None),"api",None), rows, global_export)
+                title, parts = await self.named_parts(getattr(getattr(event,"bot",None),"api",None), rows, global_export)
                 token, number = secrets.token_hex(6), 1
-                self.inventory.archive_parts(token, audience, parts)
+                self.inventory.archive_parts(token, audience, parts, title=title)
             command = f"/{action} {token}"
-            await self.send_part(event, dm, kind, token, parts, number, authorize, command)
+            await self.send_part(event, dm, title or ARCHIVE_TITLES[kind], token, parts, number, authorize, command)
             authorize()
             try:
                 await self.part_notice(event, dm, number, len(parts), command)
@@ -286,15 +290,16 @@ class BackupFlow:
             raise ValueError("分包编号无效，请使用下载说明中的指令。")
         requested = int(args[1]) if len(args)==2 else None
         audience = "cleanup:"+part
-        parts = self.inventory.archive_parts(ident, audience)
-        if parts is None:
+        saved = self.inventory.archive_parts(ident, audience)
+        if saved is None:
             rows = [r for r in job["manifest"] if full or r[3] and r[2]==part]
             if not rows:
                 raise ValueError("本次任务中没有可领取的本人原图。")
-            parts = await self.named_parts(getattr(getattr(event,"bot",None),"api",None), rows, job["kind"]=="all")
+            title, parts = await self.named_parts(getattr(getattr(event,"bot",None),"api",None), rows, job["kind"]=="all")
             if group_job:
                 parts = [[(f".backup-data/{ident}/{path}",name,size) for path,name,size in batch] for batch in parts]
-            parts = self.inventory.archive_parts(ident, audience, parts, job=ident)
+            saved = self.inventory.archive_parts(ident, audience, parts, job=ident, title=title)
+        title, parts = saved
         number, end, replay = self.clean.begin(job, dm, part, parts, requested)
         command = f"/{action} {ident}"
         kind = job["kind"] if full else "mine"
@@ -308,7 +313,7 @@ class BackupFlow:
         elif last and job["kind"]=="mine":
             note = "首次收齐后 5 分钟内可取消清理。"
         try:
-            await self.send_part(event, dm, kind, ident, parts, number, authorize, command)
+            await self.send_part(event, dm, title or ARCHIVE_TITLES[kind], ident, parts, number, authorize, command)
             authorize()
             await self.part_notice(event, dm, number, len(parts), command, extra=extra, note=note)
             if not replay:
