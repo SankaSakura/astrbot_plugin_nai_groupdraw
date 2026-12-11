@@ -5,7 +5,7 @@
     "default": 100,
     "hint": "每个白名单群分别计数。未单独设置的群使用此值，0 表示暂停。"
   },
-  "studio_limit": {"type":"int","description":"每个独立画室上限（张 / 24 小时）","default":100},
+  "studio_limit": {"type":"int","description":"个人画室默认上限（张 / 24 小时）","default":100},
   "global_admins": {
     "type": "string",
     "description": "总管理员",
@@ -14,9 +14,9 @@
   },
   "groups": {
     "type": "template_list",
-    "description": "群白名单",
+    "description": "绘图白名单（群和个人画室）",
     "default": [],
-    "hint": "每个允许绘图的群添加一条。删除条目并保存后，该群即失去绘图权限。",
+    "hint": "点「添加条目」选择「白名单群」或「个人画室」。保存并重载插件后生效。移除个人条目会冻结其画室并保留数据。",
     "templates": {
       "group": {
         "name": "白名单群",
@@ -45,6 +45,35 @@
             "description": "图库管理员",
             "default": "",
             "hint": "通常留空，自动识别群主和管理员。QQ 无法返回角色时，允许下列用户管理本群图库及提示词记录。每行填写一位管理员私聊机器人发送 /标识 得到的用户标识。QQ 明确返回普通成员时，以 QQ 为准。"
+          }
+        }
+      },
+      "studio": {
+        "name": "个人画室",
+        "display_item": "user_id",
+        "items": {
+          "user_id": {
+            "type": "string",
+            "description": "私聊用户标识",
+            "default": "",
+            "hint": "让本人私聊机器人发送 /标识，将返回的用户标识粘贴到这里。"
+          },
+          "nickname": {
+            "type": "string",
+            "description": "个人备注（选填）",
+            "default": ""
+          },
+          "limit": {
+            "type": "string",
+            "description": "个人上限（张 / 24 小时）",
+            "default": "",
+            "hint": "留空使用个人画室默认上限，填 0 暂停这个画室的出图。修改后保留近 24 小时的已用次数。"
+          },
+          "platform": {
+            "type": "string",
+            "description": "机器人实例 ID（选填）",
+            "default": "",
+            "hint": "一般留空，匹配收到此私聊用户标识的机器人。多实例需要限定范围时填 AstrBot 平台适配器实例 ID。"
           }
         }
       }

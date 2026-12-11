@@ -36,6 +36,7 @@ def matching_groups(config, group):
     if not group or not isinstance(groups, list):
         return []
     return [rule for rule in groups if isinstance(rule, dict)
+            and rule.get("__template_key", "group") == "group"
             and isinstance(rule.get("group_id"), str) and rule["group_id"].strip() == group]
 
 
@@ -44,15 +45,36 @@ def group_limit(config, group):
     if not matches:
         raise ValueError("这个群尚未加入绘图白名单。")
     if len(matches) > 1:
-        raise ValueError("本群有多条配置，请管理员在「群白名单」中只保留一条。")
-    value = matches[0].get("limit", "")
+        raise ValueError("本群有多条配置，请管理员在绘图白名单中只保留一条。")
+    return resolve_limit(matches[0].get("limit", ""), config.get("max_images_24h", 100), "本群")
+
+
+def studio_entries(entries, platform, dm=None):
+    return [entry for entry in entries if isinstance(entry, dict)
+            and entry.get("__template_key") == "studio"
+            and isinstance(entry.get("user_id"), str) and entry["user_id"].strip()
+            and (dm is None or entry["user_id"].strip() == dm)
+            and isinstance(entry.get("platform", ""), str)
+            and entry.get("platform", "").strip() in ("", platform)]
+
+
+def studio_limit(config, platform, dm):
+    matches = studio_entries(config.get("groups", []), platform, dm)
+    if len(matches) > 1:
+        raise ValueError("此人有多条适用的画室配置，请在 WebUI 中只保留一条。")
+    value = matches[0].get("limit", "") if matches else ""
+    return resolve_limit(value, config.get("studio_limit", 100), "个人画室")
+
+
+def resolve_limit(value, default, label):
     if isinstance(value, str) and not value.strip():
-        value = config.get("max_images_24h", 100)
+        value = default
     if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
         value = int(value.strip())
     if type(value) is not int or value < 0:
-        raise ValueError("请管理员将本群的出图上限设为 0 或正整数。")
+        raise ValueError(f"请管理员将{label}的出图上限设为 0 或正整数。")
     return value
+
 
 class Budget:
     def __init__(self, path):
@@ -65,7 +87,7 @@ class Budget:
             db.execute("CREATE INDEX IF NOT EXISTS by_time ON requests(stamp)")
             db.execute("CREATE INDEX IF NOT EXISTS by_group_time ON requests(group_scope, stamp)")
 
-    def reserve(self, key, limit, *, group_scope, now=None):
+    def reserve(self, key, limit, *, group_scope, now=None, label="本群"):
         now = time.time() if now is None else now
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -73,13 +95,13 @@ class Budget:
             if db.execute("SELECT 1 FROM requests WHERE id=?", (key,)).fetchone():
                 raise ValueError("这条请求已经提交过。")
             if limit <= 0:
-                raise ValueError("管理员已暂停本群绘图（24 小时上限为 0）。")
+                raise ValueError(f"管理员已暂停{label}绘图（24 小时上限为 0）。")
             count = db.execute("SELECT COUNT(*) FROM requests WHERE group_scope=?", (group_scope,)).fetchone()[0]
             if count >= limit:
                 stamp = db.execute("SELECT stamp FROM requests WHERE group_scope=? ORDER BY stamp LIMIT 1 OFFSET ?",
                                    (group_scope, count - limit)).fetchone()[0]
                 minutes = max(1, math.ceil((stamp + WINDOW - now) / 60))
-                raise ValueError(f"本群近 24 小时已使用 {count}/{limit} 个名额，约 {minutes} 分钟后再试。")
+                raise ValueError(f"{label}近 24 小时已使用 {count}/{limit} 个名额，约 {minutes} 分钟后再试。")
             db.execute("INSERT INTO requests(id,stamp,group_scope) VALUES (?,?,?)", (key, now, group_scope))
 
     def release(self, key):

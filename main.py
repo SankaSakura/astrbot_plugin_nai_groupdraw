@@ -23,7 +23,7 @@ from .drawing import DIRECTIONS, build_request
 from .deepseek import DeepSeek, request_options
 from .menu import Draft, ENTRY, FIELD, HELP, HELP_MARKDOWN, MULTILINE_EDIT, button_payload, field_key, identifiers, markdown_text
 
-from .quota import Budget, group_limit, matching_groups, migrate_groups
+from .quota import Budget, group_limit, matching_groups, migrate_groups, studio_limit
 from .drafts import Drafts, GroupMember
 from .presets import Presets
 from .references import MODES, image_urls, inspect_quote, raw_message, reference_parameters
@@ -98,9 +98,8 @@ class NovelAIGroupDraw(BackupFlow, Star):
         self.budget = Budget(data / "budget.sqlite3")
         self.drafts = Drafts(data / "drafts.sqlite3")
         self.bindings = Bindings(self.drafts.transaction)
-        self.accounts = Accounts(self.drafts)
-        self.bindings.independent = lambda db,platform,dm: dm==operator(self.config) or bool(db.execute(
-            "SELECT 1 FROM studio WHERE platform=? AND dm=? AND status='on'", (platform,dm)).fetchone())
+        self.accounts = Accounts(self.drafts, config)
+        self.bindings.independent = self.accounts.independent
         self.inventory = Inventory(self.gallery_root,self.drafts.transaction)
         self.clean = Cleanup(self.inventory)
         with self.drafts.transaction() as db:
@@ -366,7 +365,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
             if not dm or dm!=operator(self.config):
                 raise ValueError("请由唯一总管理员在私聊中执行。")
             if action=="群管理":
-                await say(self.accounts.manage(origin,body,self.config,self.bindings))
+                await say(self.accounts.manage(origin,body,self.config))
             elif action=="清空全部记录":
                 await say(self.accounts.history(origin,dm,body,time.time()))
             elif not body:
@@ -429,6 +428,8 @@ class NovelAIGroupDraw(BackupFlow, Star):
             if studio and self.bindings.get(origin,dm):
                 binding = self.bindings.get(origin,dm)
             if not binding:
+                if self.accounts.status(origin,dm,self.config)[0] == "pending":
+                    raise ValueError("你已获个人画室授权，请私聊发送 /开通画室。")
                 raise ValueError("请在目标群发送 /绑定群，有效期 48 小时。若仍无法识别，请联系管理员核对群内及私聊身份。")
             self.check_binding(binding,dm)
             owner = binding.owner
@@ -752,8 +753,8 @@ class NovelAIGroupDraw(BackupFlow, Star):
             if shutil.disk_usage(self.gallery_root).free < MAX_BYTES + 128 * 1024 * 1024:
                 raise ValueError("VPS 剩余空间不足，请先释放空间再出图。本次未请求 NovelAI。")
             try:
-                limit = int(self.config.get("studio_limit",100)) if owner.studio else group_limit(self.config, group)
-                self.budget.reserve(key, limit, group_scope=group_scope)
+                limit = studio_limit(self.config, owner.platform, user) if owner.studio else group_limit(self.config, group)
+                self.budget.reserve(key, limit, group_scope=group_scope, label="个人画室" if owner.studio else "本群")
             except sqlite3.Error as error:
                 raise ValueError("额度记录暂时不可用，请稍后再试。") from error
             try:

@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 from .inventory import digest, display_name
 from .management import operator
+from .quota import matching_groups
 from .menu import button_payload, markdown_text
 from .qq_gallery import field, qq_request, require_group_admin, send_archive
 
@@ -80,7 +81,7 @@ class BackupFlow:
                 raise ValueError("请在任务所属群操作。")
             if action not in ("领取管理备份","公布领取","取消清理"):
                 raise ValueError("请私聊机器人操作。")
-            await require_group_admin(event,owner.group,owner.user,[g for g in self.config.get("groups",[]) if g.get("group_id")==owner.group],operator(self.config))
+            await require_group_admin(event,owner.group,owner.user,matching_groups(self.config, owner.group),operator(self.config))
             if action=="公布领取":
                 if job["state"]!="ready":
                     raise ValueError("请先领取并确认完整管理备份。")
