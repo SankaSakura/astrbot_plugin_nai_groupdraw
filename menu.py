@@ -4,7 +4,7 @@ from html import escape
 
 from .drawing import DIRECTIONS, Drawing
 
-ENTRY = r"^[/／]?(群管理|开通画室|清空全部图片|清空全部重画记录|领取备份|领取管理备份|公布领取|取消清理|备份收齐|没收到|管理备份没收到|复制提示词|标识|绑定群|当前绑定|绑定码|解绑群|导出我的私聊图库|清空我的私聊图库|图库权限|预设|画图|横图|竖图|草稿|出图|测试引用|清空我的私聊提示词记录|原设置重画|我的预设重画|再出一张|再来一张|查看提示词|覆盖草稿|删除角色|清空图库|导出图库|清空全群提示词记录|清空草稿|清空|取消画图)(?=\s|$)"
+ENTRY = r"^[/／]?(群管理|开通画室|清空全部图片|清空全部记录|领取备份|领取管理备份|公布领取|取消清理|备份收齐|个人取消清理|管理取消清理|复制提示词|标识|绑定群|当前绑定|解绑群|导出私聊图库|清空个人图库|图库权限|预设|画图|草稿|出图|测试引用|清空个人记录|原设置重画|我的预设重画|再出一张|再来一张|查看提示词|覆盖草稿|删除角色|清空群聊图库|导出图库|清空群聊记录|清空草稿|清空|取消画图)(?=\s|$)"
 LABEL = r"(画面正向|画面负向|画面|正向|正面|负面|负向|反向|角色([1-6])(正向|正面|负面|负向|反向)?)"
 FIELD = re.compile(LABEL + r"(?:[：:]\s*|\s+|$)([\s\S]*)")
 MULTILINE_EDIT = re.compile(LABEL + r"[ \t]+")
@@ -13,13 +13,12 @@ HELP_GROUPS = {
         ("/绑定群", "在白名单群 @机器人发送。首次绑定、在同群续期 48 小时，或切换到此群"),
         ("/当前绑定", "绑定后私聊发送，核对群名和到期时间，再用 /出图"),
         ("/解绑群", "私聊发送，解除当前绑定"),
-        ("/绑定码", "私聊获取一次性码，再于 5 分钟内到目标群 @机器人发送 /绑定群 验证码"),
         ("/导出图库", "私聊可下载本人在绑定群的群聊和私聊原图；群内供管理员导出全群群聊原图"),
-        ("/导出我的私聊图库", "在私聊下载本人归属当前绑定群的私聊原图 ZIP"),
-        ("/开通画室", "已获独立画室资格时，在私聊核对并切换"),
-        ("/领取备份", "私聊发送任务号，领取本人在清理清单中的私聊原图"),
-        ("/清空我的私聊图库", "私聊发齐 ZIP 后 5 分钟无异议才删除，可以点击没收到取消"),
-        ("/清空我的私聊提示词记录", "在私聊清除本人归属当前绑定群的私聊提示词和重画记录"),
+        ("/导出私聊图库", "在私聊下载本人归属当前绑定群的私聊原图 ZIP"),
+        ("/开通画室", "已获独立画室资格时，私聊发送即解除原群绑定并切换"),
+        ("/领取备份", "私聊发送任务号，领取本人的私聊原图。可用 /个人取消清理 任务号 保留自己的原图"),
+        ("/清空个人图库", "私聊发齐 ZIP 后 5 分钟无异议才删除，可点「个人取消清理」保留原图"),
+        ("/清空个人记录", "在私聊清除本人归属当前绑定群的私聊提示词和重画记录"),
     ],
     "绘图与个人设置": [
         ("/画图", "打开你的绘图草稿，也可发送 /草稿"),
@@ -40,9 +39,9 @@ HELP_GROUPS = {
     "管理员指令": [
         ("/群管理", "唯一总管理员私聊开通群、调整滚动额度、授权或冻结独立画室"),
         ("/清空全部图片", "总管理员私聊收齐完整备份后确认删除"),
-        ("/清空全部重画记录", "总管理员私聊确认清理历史图卡记录"),
-        ("/清空图库", "管理员私聊领取含群聊和私聊原图的完整备份，确认并公布后开放领取 24 小时"),
-        ("/清空全群提示词记录", "清除本群所有人的提示词和重画记录，保留原图和草稿"),
+        ("/清空全部记录", "总管理员私聊确认清除全部历史提示词和重画记录"),
+        ("/清空群聊图库", "管理员私聊领取含群聊和私聊原图的完整备份，确认并公布后开放领取 24 小时。私聊 /管理取消清理 任务号 可终止整个任务"),
+        ("/清空群聊记录", "清除本群所有人的提示词和重画记录，保留原图和草稿"),
     ],
 }
 
@@ -111,26 +110,17 @@ class Draft:
                 fields[key] = value
         return Draft(self.direction, fields)
 
-    def history_text(self, presets, page, pages):
-        text, md = self.text(f"草稿提示词（原图：{self.direction}）", preview=False)
-        heading = "预设提示词（出图时）"
-        if pages > 1:
-            heading += f" · {page}/{pages}"
-        lines = [heading]
-        blocks = ["## " + heading]
-        for preset in presets:
-            label = f"{preset['key']} · {preset['name']}"
-            lines.append(label)
-            parts = ["**" + markdown_text(label) + "**"]
-            for side, title in (("positive", "正向"), ("negative", "负向")):
+    def history_text(self):
+        text, _ = self.text(f"草稿提示词（原图：{self.direction}）", preview=False)
+        lines = [text, "", "预设提示词（出图时）"]
+        for preset in self.presets:
+            lines.append(f"{preset['key']} · {preset['name']}")
+            for side, label in (("positive", "正向"), ("negative", "负向")):
                 if preset[side]:
-                    lines.append(title + "：" + preset[side])
-                    parts.append("- " + title + "：" + tag_markdown(preset[side], indent="  "))
-            blocks.append("\n".join(parts))
-        if not presets:
+                    lines.append(f"{label}：{preset[side]}")
+        if not self.presets:
             lines.append("无")
-            blocks.append("无")
-        return text + "\n\n" + "\n".join(lines), md + "\n\n" + "\n\n".join(blocks)
+        return "\n".join(lines)
 
     def roles(self):
         return [i for i in range(1, 7) if any(
@@ -178,7 +168,7 @@ class Draft:
         for i in roles[start:start+3]:
             rows.append([edit(f"角色{i}正向"), edit(f"角色{i}负向"), ("删除", f"/删除角色 {i}")])
         target = "横图" if self.direction == "竖图" else "竖图"
-        rows.append([(target, "/" + target),
+        rows.append([(target, "/画图 " + target),
                      ("出图", "/出图 参考模式：角色"), ("清空", "/清空草稿")])
         if len(roles) > 3:
             rows[-1].append(("上一页", "/草稿 1") if start else ("下一页", "/草稿 2"))
@@ -196,32 +186,3 @@ def button_payload(rows):
                     "enter": command.startswith("/查看提示词 ") or (command.startswith("/预设") and label not in ("新建预设", "编辑预设"))
                     or label in ("删除", "按原设置重画", "用我的预设重画", "查看提示词", "覆盖草稿", "上一页", "下一页"), "unsupport_tips": "请发送对应指令"}}
         for j, (label, command) in enumerate(row)]} for i, row in enumerate(rows)]}}
-
-def parse_draft(body):
-    """Read the existing one-line and multi-line shortcuts without renumbering roles."""
-    direction = "竖图"
-    parts = body.strip().split(maxsplit=1)
-    if parts and parts[0] in DIRECTIONS:
-        direction = DIRECTIONS[parts[0]]
-        body = parts[1] if len(parts) > 1 else ""
-    draft = Draft(direction)
-    key = "画面正向"
-    for raw in body.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        match = re.match(r"^(画面正向|画面负向|画面|正向|正面|负面|负向|反向|角色\s*(\d+)\s*(正向|正面|负面|负向|反向)?)\s*[:：]\s*(.*)$", line)
-        if match:
-            label, number, polarity, value = match.groups()
-            if number and number not in "1 2 3 4 5 6".split():
-                raise ValueError("角色编号可用 1 到 6。")
-            key = field_key(label, number, polarity)
-            if key in draft.fields:
-                raise ValueError(f"「{key}」重复，请合并。")
-            draft.fields[key] = value.strip()
-        else:
-            if re.match(r"^角色\s*\d+\s*(正向|反向|负向)?(?:\s|$)",line):
-                raise ValueError("多行指令请写成「角色1正向：提示词」。")
-            draft.fields[key] = (draft.fields.get(key, "") + "\n" + line).strip()
-    return draft
-

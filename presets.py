@@ -1,5 +1,4 @@
 """Group preset catalog, member selections, and QQ commands."""
-import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, replace
@@ -113,49 +112,6 @@ class Presets:
             catalog = self.catalog(db, member)
             keys = self.selection(db, member)
             return [asdict(catalog[key]) for key in keys]
-
-    def history_panel(self, member, code, snapshot, options):
-        # Cards are visible to the group. A different reader's first tap opens
-        # their own controls before they make a choice.
-        viewer = hashlib.sha256(member.draft_key.encode()).hexdigest()[:16]
-        if options and (len(options) not in (1, 4) or not re.fullmatch(r"[1-9][0-9]{0,8}", options[0])):
-            raise ValueError("请重新点击原图的「查看提示词」。")
-        page = int(options[0]) if options else 1
-        per_page = 4
-        pages = max(1, (len(snapshot.presets) + per_page - 1) // per_page)
-        if page > pages:
-            raise ValueError("这张图没有这一页预设。")
-        presets = snapshot.presets[(page-1)*per_page:page*per_page]
-        command = "/查看提示词 " + code
-        nav = [("覆盖草稿", "/覆盖草稿 " + code)]
-        if page > 1:
-            nav.append(("上一页", f"{command} {page-1}"))
-        if page < pages:
-            nav.append(("下一页", f"{command} {page+1}"))
-        switches = []
-        with self.transaction() as db:
-            catalog = self.catalog(db, member)
-            selected = self.selection(db, member)
-            text, md = snapshot.history_text(presets, page, pages)
-            if len(options) == 4:
-                _, action, key, card_viewer = options
-                if action not in ("开启", "关闭") or key not in {p["key"] for p in presets} or key not in catalog:
-                    raise ValueError("这项预设不可用，请重新查看提示词。")
-                if card_viewer == viewer:
-                    verb = "启用" if action == "开启" else "停用"
-                    selected = self.update_selection(db, member, selected, verb, [key])
-            for preset in presets:
-                key = preset["key"]
-                if key in catalog:
-                    action = "关闭" if key in selected else "开启"
-                    switches.append((action + " " + key, f"{command} {page} {action} {key} {viewer}"))
-                    current = catalog[key]
-                    if asdict(current) != preset:
-                        note = f"{key} 已更新，开启时使用本群当前版本「{current.name}」。"
-                        text += "\n" + note
-                        md += "\n\n" + markdown_text(note)
-        rows = [switches[i:i + 3] for i in range(0, len(switches), 3)]
-        return text, md, rows + [nav]
 
     def command(self, member, body):
         lines = body.splitlines() or [""]

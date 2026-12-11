@@ -14,6 +14,9 @@ class Cleanup:
         with self.tx() as db:
             db.execute("CREATE TABLE IF NOT EXISTS cleanup (id TEXT PRIMARY KEY, kind TEXT, scope TEXT, owner TEXT, label TEXT, platform TEXT, state TEXT, deadline REAL, manifest TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS delivery (job TEXT, recipient TEXT, part TEXT, cursor INTEGER, status TEXT, until REAL, PRIMARY KEY(job,recipient,part))")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_objections'").fetchone():
+                db.execute("CREATE TABLE legacy_objections (id TEXT PRIMARY KEY)")
+                db.execute("INSERT INTO legacy_objections SELECT id FROM cleanup WHERE state NOT IN ('done','cancel')")
             db.execute("CREATE TABLE IF NOT EXISTS cleanup_clock (id INTEGER PRIMARY KEY, stamp REAL)")
             db.execute("CREATE TABLE IF NOT EXISTS backup_proof (token TEXT PRIMARY KEY, job TEXT, platform TEXT, dm TEXT, expires REAL, ok INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS gallery_identity (platform TEXT, scope TEXT, dm TEXT, who TEXT, PRIMARY KEY(platform,scope,dm))")
@@ -127,6 +130,8 @@ class Cleanup:
 
     def acknowledge(self, job, dm):
         with self.tx() as db:
+            if not db.execute("SELECT 1 FROM cleanup WHERE id=? AND state NOT IN ('done','cancel')",(job["id"],)).fetchone():
+                raise ValueError("该清理任务已经结束。")
             sent = db.execute("SELECT status FROM delivery WHERE job=? AND recipient=? AND part='full'",(job["id"],dm)).fetchone()
             if not sent or sent[0]!="sent":
                 raise ValueError("请先领取全部管理备份分包。")
@@ -143,7 +148,8 @@ class Cleanup:
 
     def cancel(self, ident):
         with self.tx() as db:
-            db.execute("UPDATE cleanup SET state='cancel' WHERE id=?",(ident,))
+            if not db.execute("UPDATE cleanup SET state='cancel' WHERE id=? AND state NOT IN ('done','cancel')", (ident,)).rowcount:
+                raise ValueError("该清理任务已经结束。")
 
     def remove(self, db, ident, rows):
         for path,_,_,_,size,_,_ in rows:

@@ -86,7 +86,7 @@ class BackupFlow:
                     raise ValueError("请先领取并确认完整管理备份。")
                 now = time.time()
                 text = (f"任务 {ident} 领取截止 {self.expiry(now+86400)}。请私聊 /领取备份 {ident} 领取本人私聊原图。"
-                        f"未领取的原图到期清理。如未收到，请私聊 /没收到 {ident}。")
+                        f"未领取的原图到期清理。如未收到，请私聊 /个人取消清理 {ident}。")
                 try:
                     result = await event.bot.api.post_group_message(group_openid=owner.group,
                         msg_id=event.message_obj.message_id,msg_seq=1,msg_type=0,content=text)
@@ -117,7 +117,7 @@ class BackupFlow:
             self.clean.cancel(ident)
             await say("已取消余下清理。")
             return
-        full = action in ("领取管理备份","备份收齐","管理备份没收到")
+        full = action in ("领取管理备份","备份收齐","管理取消清理")
         if job["kind"]=="mine" and full or job["kind"]=="all" and not full:
             raise ValueError("请选择对应的个人或管理备份。")
         def authorize():
@@ -133,16 +133,19 @@ class BackupFlow:
         part = "full" if full else self.clean.who(job,dm)
         if not part:
             raise ValueError("无法核实原图归属。请先在目标群验证身份并重新领取。")
-        if action in ("没收到","管理备份没收到"):
-            self.clean.object(job,dm,part)
+        if action in ("个人取消清理","管理取消清理"):
+            if full:
+                self.clean.cancel(ident)
+            else:
+                self.clean.object(job,dm,part)
             if job["kind"]=="mine":
                 text = "已取消本次个人图库清理，图片已保留。"
             elif full:
-                text = f"已暂停整个群清理任务。请重新领取 /领取管理备份 {ident}。"
+                text = "已取消整个清理任务。如需清理，请重新发起。"
             else:
                 label = job["label"]
                 text = (f"已取消本次对你在「{label}」下私聊原图的删除，图片已保留。\n\n"
-                        f"如需自行清理，请先私聊发送 /当前绑定，确认绑定的是「{label}」后，再发送 /清空我的私聊图库。")
+                        f"如需自行清理，请先私聊发送 /当前绑定，确认绑定的是「{label}」后，再发送 /清空个人图库。")
             await say(text)
             return
         if action=="备份收齐":
@@ -176,8 +179,8 @@ class BackupFlow:
                 await send_archive(api,"",event.message_obj.message_id,output,os.fstat(output.fileno()).st_size,
                                    f"图库-{ident}-{cursor+1}至{end}.zip",dm=dm,authorize=authorize)
             last = end==len(entries)
-            dispute = ("/管理备份没收到 " if full else "/没收到 ")+ident
-            rows = [[("没收到",dispute)]]
+            dispute = ("/管理取消清理 " if full else "/个人取消清理 ")+ident
+            rows = [[("管理取消清理" if full else "个人取消清理",dispute)]]
             if not last:
                 command = f"/{action} {ident}"
                 text = f"已发至第 {end} 张，共 {len(entries)} 张。继续领取：{command}。未收到：{dispute}"

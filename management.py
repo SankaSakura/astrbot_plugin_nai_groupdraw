@@ -34,7 +34,7 @@ class Accounts:
         with self.tx() as db:
             db.execute("INSERT OR REPLACE INTO studio VALUES (?,?,?,?)",(platform,dm,status,secrets.token_hex(8)))
         if enable and old:
-            return "已授权。请对方私聊发送 /开通画室，核对原绑定群后确认切换。"
+            return "已授权。请对方私聊发送 /开通画室，立即解除原绑定并切换。"
         return "已开通个人画室。" if enable else "已冻结个人画室，原有数据保留。"
 
     def studio(self, platform, dm, config):
@@ -42,21 +42,15 @@ class Accounts:
         if status=="on":
             return Binding(GroupMember(platform,"studio",dm,dm,True,True),0,revision)
 
-    def activate(self, platform, dm, config, bindings, confirmation, receipt):
-        status,_ = self.status(platform,dm,config)
-        if status=="off":
-            raise ValueError("尚未获准使用独立画室。")
-        old = bindings.get(platform,dm)
-        if old and confirmation != "确认 "+old.revision:
-            return (f"原绑定群标识 {old.owner.group}。可先用 /导出图库 领取旧图。旧图仍归原群。"
-                    f"确认切换请发送 /开通画室 确认 {old.revision}")
+    def activate(self, platform, dm, config, bindings, receipt):
         with self.tx() as db:
+            row = db.execute("SELECT status FROM studio WHERE platform=? AND dm=?", (platform,dm)).fetchone()
+            if dm!=operator(config) and (not row or row[0] not in ("pending","on")):
+                raise ValueError("尚未获准使用独立画室。")
             bindings.once(db,receipt)
-            if old and not db.execute("DELETE FROM dm_binding WHERE platform=? AND dm=? AND revision=?",(platform,dm,old.revision)).rowcount:
-                raise ValueError("绑定已经变化，请重新确认。")
-            db.execute("DELETE FROM dm_pair WHERE platform=? AND dm=?", (platform,dm))
+            db.execute("DELETE FROM dm_binding WHERE platform=? AND dm=?", (platform,dm))
             db.execute("INSERT OR REPLACE INTO studio VALUES (?,?,?,?)",(platform,dm,"on",secrets.token_hex(8)))
-        return "已启用独立个人画室，旧图归属保留。"
+        return "已启用独立个人画室，原群绑定已解除，旧图仍归原群。"
 
     def manage(self, platform, body, config, bindings):
         args = body.split()
@@ -106,7 +100,7 @@ class Accounts:
                 ids = [r[0] for r in db.execute("SELECT id FROM recipe")]
                 token = secrets.token_hex(6)
                 db.execute("INSERT INTO history_clear VALUES (?,?,?,?,?)",(token,platform,dm,json.dumps(ids),now+300))
-                return f"将清除 {len(ids)} 条重画记录。五分钟内发送 /清空全部重画记录 确认 {token}"
+                return f"将清除 {len(ids)} 条提示词和重画记录。五分钟内发送 /清空全部记录 确认 {token}"
             row = db.execute("SELECT ids FROM history_clear WHERE token=? AND platform=? AND dm=?",
                              (body.removeprefix("确认 "),platform,dm)).fetchone()
             if not body.startswith("确认 ") or not row:
@@ -116,5 +110,5 @@ class Accounts:
                 db.execute("INSERT INTO cleared_recipe SELECT id,group_scope,owner,private FROM recipe WHERE id=?",(ident,))
                 count += db.execute("DELETE FROM recipe WHERE id=?",(ident,)).rowcount
             db.execute("DELETE FROM history_clear WHERE token=?",(body[3:],))
-        return f"已清除 {count} 条重画记录。"
+        return f"已清除 {count} 条提示词和重画记录。"
 

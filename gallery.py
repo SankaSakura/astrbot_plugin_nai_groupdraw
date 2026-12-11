@@ -96,7 +96,7 @@ class Gallery:
             if authorize:
                 authorize()
             if expected is not None and self._snapshot() != expected:
-                raise ValueError("待删除的图片已变化，请重新发送 /清空我的私聊图库。")
+                raise ValueError("待删除的图片已变化，请重新发送 /清空个人图库。")
             live = self.live
             trash = self.path / ".deleting"
             staging = self.path / ".pending"
