@@ -71,8 +71,8 @@ class Bindings:
                                       (owner.platform,owner.group,owner.user)).fetchone()
                 if previous:
                     dm = previous[0]
-            if dm in blocked:
-                raise ValueError("当前账号没有绘图权限。")
+            if dm in blocked or (callable(getattr(self, 'independent', None)) and self.independent(db,owner.platform,dm)):
+                raise ValueError("当前账号被禁用或已使用独立画室，不能绑定群。")
             db.execute("DELETE FROM dm_pair WHERE platform=? AND dm=?", (owner.platform,dm))
             expires = int(time.time()) + 48*3600
             db.execute("INSERT OR REPLACE INTO dm_binding VALUES (?,?,?,?,?,?,?)",

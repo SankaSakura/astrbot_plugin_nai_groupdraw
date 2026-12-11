@@ -5,11 +5,12 @@
     "default": 100,
     "hint": "每个白名单群分别计数。未单独设置的群使用此值，0 表示暂停。"
   },
+  "studio_limit": {"type":"int","description":"每个独立画室上限（张 / 24 小时）","default":100},
   "global_admins": {
-    "type": "text",
+    "type": "string",
     "description": "总管理员",
     "default": "",
-    "hint": "私聊机器人发送 /标识，复制「你的用户标识」，每行填一人。总管理员可以在所有白名单群导出或清空当前群的图库、清空当前群的提示词记录。"
+    "hint": "私聊机器人发送 /标识，复制「你的用户标识」，仅填一人。旧配置有多人时请选定唯一一人。总管理员可以在所有白名单群导出或清空当前群的图库、清空当前群的提示词记录。"
   },
   "groups": {
     "type": "template_list",
@@ -97,9 +98,9 @@
   },
   "deepseek_enabled": {
     "type": "bool",
-    "description": "启用 /DS整理 和 /DS出图",
+    "description": "启用 /DS整理、/DS出图 和 /DS提问",
     "default": false,
-    "hint": "仅指定指令会向 DeepSeek 官方 API 发送要求及相关草稿、预设信息。"
+    "hint": "只在使用 DS 指令时调用。提问会发送问题与选中的附图，并可联网搜索。"
   },
   "deepseek_api_key": {
     "type": "string",

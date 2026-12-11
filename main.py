@@ -30,14 +30,19 @@ from .references import MODES, image_urls, inspect_quote, raw_message, reference
 from .qq_image import send_image_card
 from .bindings import Bindings
 from .gallery import Gallery
+from .inventory import Inventory, digest, display_name
+from .management import Accounts, operator
+from .cleanup import Cleanup
+from .backup_flow import BackupFlow
+from .questions import question
 from .qq_gallery import field as message_field, qq_request, release_event_roles, require_group_admin, retain_event_roles, send_archive
 
 class Rejected(ValueError):
     """Upstream confirmed it did not accept the request."""
 
 ENDPOINT = "https://image.novelai.net/ai/generate-image"
-DS_ENTRY = r"^[/／](?i:DS)(整理|出图)(?=\s|$)"
-DS_CANDIDATE = r"^[/／]?(?i:DS)(?:整理|出图)(?=\s|$)"
+DS_ENTRY = r"^[/／](?i:DS)(整理|出图|提问)(?=\s|$)"
+DS_CANDIDATE = r"^[/／]?(?i:DS)(?:整理|出图|提问)(?=\s|$)"
 MAX_BYTES = 16 * 1024 * 1024
 
 def content_rejected(error):
@@ -79,7 +84,7 @@ def unpack_images(archive):
         return images
     raise ValueError("NovelAI 返回的数据中没有可发送的 PNG。")
 
-class NovelAIGroupDraw(Star):
+class NovelAIGroupDraw(BackupFlow, Star):
     def __init__(self, context: Context, config):
         super().__init__(context)
         self.config = config
@@ -93,12 +98,80 @@ class NovelAIGroupDraw(Star):
         self.budget = Budget(data / "budget.sqlite3")
         self.drafts = Drafts(data / "drafts.sqlite3")
         self.bindings = Bindings(self.drafts.transaction)
-        self.clear_requests = {}
+        self.accounts = Accounts(self.drafts)
+        self.bindings.independent = lambda db,platform,dm: dm==operator(self.config) or bool(db.execute(
+            "SELECT 1 FROM studio WHERE platform=? AND dm=? AND status='on'", (platform,dm)).fetchone())
+        self.inventory = Inventory(self.gallery_root,self.drafts.transaction)
+        self.clean = Cleanup(self.inventory)
+        with self.drafts.transaction() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS gallery_route (scope TEXT PRIMARY KEY, grp TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS gallery_notice (platform TEXT, dm TEXT, PRIMARY KEY(platform,dm))")
+            old = db.execute("SELECT platform,bot,grp,dm,member FROM dm_binding").fetchall()
+            # Legacy gallery paths are one-way hashes. Only recover names/lookup IDs from
+            # existing, scoped records, never infer authors by matching timestamps.
+            known = db.execute("SELECT owner FROM draft").fetchall()
+            for (encoded,) in known:
+                try:
+                    parts = json.loads(encoded)
+                except (ValueError,TypeError):
+                    continue
+                if not isinstance(parts,list) or len(parts)!=4 or not all(isinstance(v,str) and v for v in parts):
+                    continue
+                member = GroupMember(*parts)
+                scope = digest(member.group_scope)
+                db.execute("INSERT OR IGNORE INTO gallery_route VALUES (?,?)",(scope,member.group))
+                db.execute("INSERT OR IGNORE INTO gallery_member VALUES (?,?,?,'')",(scope,digest(member.user),member.user))
+                db.execute("INSERT OR IGNORE INTO gallery_scope VALUES (?,?)",(scope,self.group_name(member.group)))
+        for platform,bot,grp,dm,member in old:
+            prior = GroupMember(platform,bot,grp,member)
+            self.clean.identity(platform,digest(prior.group_scope),dm,digest(member))
+            self.inventory.observe(prior.group_scope,self.group_name(grp),member)
+        self.worker = None
+        self.qq_clients = {}
         self.presets = Presets(self.drafts.transaction)
         self.deepseek = DeepSeek(self.drafts)
         self.group_user_model = retain_event_roles()
 
+    async def initialize(self):
+        await asyncio.to_thread(self.inventory.scan)
+        await asyncio.to_thread(self.clean.tick,True)
+        self.worker = asyncio.create_task(self.cleanup_worker())
+
+    async def cleanup_worker(self):
+        while True:
+            await asyncio.sleep(10)
+            try:
+                with self.drafts.transaction() as db:
+                    platforms = [r[0] for r in db.execute("SELECT DISTINCT platform FROM cleanup WHERE state='active'")]
+                offline = False
+                for platform in platforms:
+                    client = self.qq_clients.get(platform)
+                    if client is None or (callable(getattr(client,"is_closed",None)) and client.is_closed()):
+                        offline = True
+                        break
+                    try:
+                        info = await asyncio.wait_for(qq_request(client.api,"GET","/users/@me"),timeout=5)
+                        if not message_field(info,"id"):
+                            offline = True
+                    except Exception:
+                        offline = True
+                await asyncio.to_thread(self.clean.tick,offline=offline)
+                await asyncio.to_thread(self.clean.collect_backups)
+            except (OSError,sqlite3.Error,ValueError) as exc:
+                logger.error(f"图库定时清理未完成 ({type(exc).__name__})")
+
+    def scope_group(self, scope):
+        with self.drafts.transaction() as db:
+            row = db.execute("SELECT grp FROM gallery_route WHERE scope=?", (scope,)).fetchone()
+        return row[0] if row else None
+
     async def terminate(self):
+        if self.worker is not None:
+            self.worker.cancel()
+            try:
+                await self.worker
+            except asyncio.CancelledError:
+                pass
         release_event_roles(self.group_user_model)
         self.group_user_model = None
 
@@ -134,7 +207,7 @@ class NovelAIGroupDraw(Star):
         plain_hint = "参考模式可填：" + "、".join(MODES) + "。例如 /出图 参考模式：服装"
         await self.menu(event, text + "\n" + plain_hint, markdown + "\n\n" + hint, rows)
 
-    async def menu(self, event, message, paragraphs, rows=None, *, draft_menu=True, all_commands=False):
+    async def menu(self, event, message, paragraphs, rows=None, *, draft_menu=True, all_commands=False, seq=1):
         api = getattr(getattr(event, "bot", None), "api", None)
         group = event.get_group_id()
         dm = None if group else self.dm_id(event)
@@ -149,11 +222,13 @@ class NovelAIGroupDraw(Star):
                 template = self.config.get("keyboard_id") if draft_menu else None
                 extra["keyboard"] = {"id": template} if template else button_payload(rows)
             try:
-                payload = dict(msg_type=2, msg_id=mid, msg_seq=1, markdown=markdown, **extra)
+                payload = dict(msg_type=2, msg_id=mid, msg_seq=seq, markdown=markdown, **extra)
                 if dm:
-                    await qq_request(api, "POST", f"/v2/users/{quote(dm, safe='')}/messages", json=payload)
+                    result = await qq_request(api, "POST", f"/v2/users/{quote(dm, safe='')}/messages", json=payload)
                 else:
-                    await api.post_group_message(group_openid=group, **payload)
+                    result = await api.post_group_message(group_openid=group, **payload)
+                if seq!=1 and not message_field(result,"id"):
+                    raise ValueError("QQ 未确认操作卡片送达。")
                 return
             except Exception as error:
                 logger.info(f"QQ menu fallback ({type(error).__name__})")
@@ -177,7 +252,7 @@ class NovelAIGroupDraw(Star):
         finally:
             event.stop_event()
 
-    @filter.regex(ENTRY + "|" + DS_CANDIDATE + r"|^\s*\[引用消息[\s\S]*(?:测试引用|出图|(?i:DS)整理)")
+    @filter.regex(ENTRY + "|" + DS_CANDIDATE + r"|^\s*\[引用消息[\s\S]*(?:测试引用|出图|(?i:DS)(?:整理|提问))")
     async def draw(self, event: AstrMessageEvent):
         group, user = str(event.get_group_id() or ""), str(event.get_sender_id() or "")
         text = event.message_str.strip()
@@ -233,6 +308,10 @@ class NovelAIGroupDraw(Star):
     def check_binding(self, binding, dm):
         owner = binding.owner
         blocked = identifiers(self.config.get("blocked_users"))
+        if owner.studio:
+            if dm in blocked or self.accounts.studio(owner.platform,dm,self.config)!=binding:
+                raise ValueError("个人画室权限已变化。")
+            return
         if (not matching_groups(self.config, owner.group) or dm in blocked or owner.user in blocked or
                 self.bindings.get(owner.platform, dm) != binding):
             raise ValueError("绑定已变化、到期或权限已撤销，请在目标群重新发送 /绑定群。")
@@ -260,13 +339,39 @@ class NovelAIGroupDraw(Star):
             await self.menu(event, HELP, HELP_MARKDOWN)
             return
         origin = event.get_platform_id()
+        if getattr(event,"bot",None) is not None:
+            self.qq_clients[origin] = event.bot
         bot = str(event.get_self_id() or "")
         mid = getattr(event.message_obj, "message_id", None)
         owner = GroupMember(origin, bot, group, user)
         binding = None
         if not group and not dm:
             raise ValueError("未能核实 QQ 私聊身份。")
+        if action in ("群管理","清空全部重画记录","清空全部图片"):
+            if not dm or dm!=operator(self.config):
+                raise ValueError("请由唯一总管理员在私聊中执行。")
+            if action=="群管理":
+                await say(self.accounts.manage(origin,body,self.config,self.bindings))
+            elif action=="清空全部重画记录":
+                await say(self.accounts.history(origin,dm,body,time.time()))
+            elif not body:
+                await self.start_cleanup(event,"all",owner,dm)
+            else:
+                raise ValueError("请单独发送 /清空全部图片。")
+            return
+        if action=="开通画室":
+            if not dm:
+                raise ValueError("请私聊机器人操作。")
+            await say(self.accounts.activate(origin,dm,self.config,self.bindings,body,str((origin,dm,mid))))
+            return
+        if action in ("领取备份","领取管理备份","公布领取","取消清理","备份收齐","没收到","管理备份没收到"):
+            await self.backup_command(event,owner,dm,action,body)
+            return
+        studio = self.accounts.studio(origin,dm,self.config) if dm else None
         if action in ("绑定群", "绑定码", "解绑群", "当前绑定"):
+            if studio:
+                await say("你当前使用独立个人画室，私聊出图不占群额度。")
+                return
             if not origin or not mid or (group and not bot):
                 raise ValueError("缺少机器人或消息标识，请重新发送。")
             command_id = json.dumps([origin,bot if group else "dm",group,dm or user,str(mid)])
@@ -281,7 +386,10 @@ class NovelAIGroupDraw(Star):
                 if member in blocked:
                     return
                 expires = self.bindings.bind(owner,member,body,command_id,blocked)
-                await say(f"已绑定到「{self.group_name(group)}」，有效至 {self.expiry(expires)}。私聊出图计入该群额度。")
+                with self.drafts.transaction() as db:
+                    verified = db.execute("SELECT dm FROM dm_binding WHERE platform=? AND grp=? AND member=?", (origin,group,user)).fetchone()[0]
+                self.clean.identity(origin,digest(owner.group_scope),verified,digest(user))
+                await say(f"已绑定到「{self.group_name(group)}」，有效至 {self.expiry(expires)}。私聊出图计入该群额度。清群时本群管理员可领取含私聊图的完整备份。")
             elif group or body:
                 raise ValueError(f"请私聊单独发送 /{action}。")
             elif action == "解绑群":
@@ -298,7 +406,12 @@ class NovelAIGroupDraw(Star):
                           if binding else "当前没有有效绑定。请在目标群发送 /绑定群。")
             return
         if dm:
-            binding = self.bindings.get(origin,dm)
+            binding = studio or self.bindings.get(origin,dm)
+            if studio and self.bindings.get(origin,dm) and action not in ("导出图库","导出我的私聊图库"):
+                await say(self.accounts.activate(origin,dm,self.config,self.bindings,"",str((origin,dm,mid))))
+                return
+            if studio and self.bindings.get(origin,dm):
+                binding = self.bindings.get(origin,dm)
             if not binding:
                 raise ValueError("请在目标群发送 /绑定群，有效期 48 小时。已绑定但仍提示时，私聊发送 /绑定码。")
             self.check_binding(binding,dm)
@@ -307,9 +420,27 @@ class NovelAIGroupDraw(Star):
             if action in ("图库权限","清空图库","清空全群提示词记录"):
                 raise ValueError("群管理操作请在绑定群中执行。")
         group_entries = matching_groups(self.config, group)
-        if not group_entries:
+        if not group_entries and not owner.studio:
             await event.send(event.plain_result("这个群尚未加入绘图白名单。"))
             return
+        scope = digest(owner.group_scope)
+        author = message_field(raw_message(event),"author")
+        name = display_name(message_field(author,"nickname"),message_field(author,"username"),
+                            getattr(event,"get_sender_name",lambda:None)(),exclude=(user,dm))
+        if dm:
+            self.clean.identity(origin,scope,dm,digest(user))
+            if not owner.studio and action in ("出图","DS出图","原设置重画","我的预设重画","再来一张","再出一张"):
+                with self.drafts.transaction() as db:
+                    notified = db.execute("SELECT 1 FROM gallery_notice WHERE platform=? AND dm=?",(origin,dm)).fetchone()
+                if not notified:
+                    await say("私聊原图归属当前绑定群。清理群图库时，本群管理员和总管理员可以在私聊领取含这些原图的备份。")
+                    with self.drafts.transaction() as db:
+                        db.execute("INSERT OR IGNORE INTO gallery_notice VALUES (?,?)",(origin,dm))
+        if not dm or owner.studio:
+            self.inventory.observe(owner.group_scope,"个人画室" if owner.studio else self.group_name(group),user,name)
+        if not owner.studio:
+            with self.drafts.transaction() as db:
+                db.execute("INSERT OR REPLACE INTO gallery_route VALUES (?,?)",(scope,group))
         receipt = (owner.history_owner, group, str(mid or uuid.uuid4()))
         if dm:
             receipt = (origin, "dm", dm, receipt[-1])
@@ -334,7 +465,9 @@ class NovelAIGroupDraw(Star):
                 elif action == "清空我的私聊提示词记录":
                     await say(f"已清除 {self.drafts.clear_private_history(owner)} 条个人私聊提示词和重画记录。")
                 else:
-                    await self.clear_private_gallery(event, binding, dm, gallery, body)
+                    if body:
+                        raise ValueError("请单独发送 /清空我的私聊图库。")
+                    await self.start_cleanup(event,"mine",owner,dm)
                 return
             if action == "测试引用":
                 quote = inspect_quote(event)
@@ -356,7 +489,7 @@ class NovelAIGroupDraw(Star):
                     await say(f"请单独发送 /{action}。")
                     return
                 api, permission = await require_group_admin(
-                    event, group, user, group_entries, self.config.get("global_admins"))
+                    event, group, user, group_entries, operator(self.config))
                 if action == "图库权限":
                     await say(permission + "，可以导出图库、清空图库和清空全群提示词记录。")
                     return
@@ -369,8 +502,7 @@ class NovelAIGroupDraw(Star):
                     if self.exporting == owner.group_scope:
                         await say("本群图库正在导出，文件发送结束后可以清空。")
                         return
-                    count = await asyncio.to_thread(gallery.clear)
-                    await say(f"已清空本群图库，共删除 {count} 张原图。")
+                    await self.start_cleanup(event,"group",owner,None)
                 else:
                     await self.export_gallery(event, api, owner, mid, gallery)
                 return
@@ -386,11 +518,15 @@ class NovelAIGroupDraw(Star):
                 draft, _ = self.drafts.edit(owner, replacement=Draft())
                 await self.show_draft(event, owner, draft)
                 return
-            if action in ("查看提示词", "覆盖草稿"):
+            if action in ("查看提示词", "覆盖草稿", "复制提示词"):
                 parts = body.split()
                 code = parts[0] if parts else ""
                 snapshot = self.drafts.recipe(owner, code, shared=True)
-                if action == "查看提示词":
+                if action == "复制提示词":
+                    text,_ = snapshot.effective().text("本次出图提示词",preview=False)
+                    for start in range(0,len(text),1500):
+                        await say(text[start:start+1500])
+                elif action == "查看提示词":
                     panel = self.presets.history_panel(owner, code, snapshot, parts[1:])
                     await self.menu(event, *panel, draft_menu=False, all_commands=True)
                 else:
@@ -402,20 +538,28 @@ class NovelAIGroupDraw(Star):
             original_settings = action in ("原设置重画", "再出一张", "再来一张")
             reference_body = body if action == "出图" else None
             key = hashlib.sha256(json.dumps(receipt).encode()).hexdigest()
-            if action in ("DS整理", "DS出图"):
+            if action in ("DS整理", "DS出图", "DS提问"):
                 if not self.config.get("deepseek_enabled", False):
                     raise ValueError("本插件尚未启用 DeepSeek。")
                 if not mid:
                     raise ValueError("无法取得本条消息标识，请重新发送 DS 指令。")
                 editing = action == "DS整理"
                 body, options = request_options(body)
+                if action=="DS提问":
+                    result = await question(event,owner,body,self.config,self.drafts.transaction,key,options)
+                    if dm:
+                        self.check_binding(binding,dm)
+                    await say(result)
+                    return
+                if owner.studio and editing:
+                    body = body.replace("个人预设","本群预设").replace("画室预设","本群预设")
                 ds_config = {"deepseek_model": self.config.get("deepseek_model"),
                              "deepseek_api_key": self.config.get("deepseek_api_key"),
                              "_ds_think": "--思考" in options, "_ds_web": "--联网" in options}
                 prepared = await self.deepseek.prepare(ds_config, owner, body, editing, key)
                 if dm:
                     self.check_binding(binding,dm)
-                if (not self.config.get("deepseek_enabled", False) or not matching_groups(self.config, group)
+                if (not self.config.get("deepseek_enabled", False) or (not owner.studio and not matching_groups(self.config, group))
                         or user in identifiers(self.config.get("blocked_users"))):
                     raise ValueError("当前群或账号没有 DS 使用权限。")
                 result = self.deepseek.execute(owner, body, editing, prepared)
@@ -483,43 +627,23 @@ class NovelAIGroupDraw(Star):
                     return
                 except Exception as error:
                     if content_rejected(error):
-                        await self.delivery_notice(event, api, group, mid, key, error)
+                        await self.delivery_notice(event, api, group, mid, key, error, code)
                         return
                     logger.warning(f"groupdraw {key[:12]}: QQ card fallback ({type(error).__name__})")
             try:
                 await event.send(event.chain_result([Image.fromBytes(image)]))
-                if dm and code:
-                    await say(f"查看提示词：/查看提示词 {code}\n重画：/原设置重画 {code}")
             except Exception as error:
-                await self.delivery_notice(event, api, group, mid, key, error)
+                await self.delivery_notice(event, api, group, mid, key, error, code)
+            else:
+                if code:
+                    rows = [[("查看提示词","/查看提示词 "+code),("获取可复制文本","/复制提示词 "+code)]]
+                    await self.menu(event,"本次图片操作","本次图片操作",rows,draft_menu=False,all_commands=True,seq=4)
         except ValueError as error:
             await say(str(error))
         except (OSError, sqlite3.Error):
             await say("读写绘图数据失败，请检查 VPS 数据目录和磁盘空间。")
 
 
-
-    async def clear_private_gallery(self, event, binding, dm, gallery, body):
-        key = (binding.revision, dm)
-        now = time.monotonic()
-        self.clear_requests = {k:v for k,v in self.clear_requests.items() if v[0] > now}
-        if not body:
-            snapshot = await asyncio.to_thread(gallery.snapshot)
-            self.check_binding(binding,dm)
-            if not snapshot[0]:
-                raise ValueError("你的私聊图库是空的。")
-            token = secrets.token_hex(4)
-            self.clear_requests[key] = (now+120,token,snapshot)
-            text = (f"将删除你在「{self.group_name(binding.owner.group)}」的 {snapshot[0]} 张私聊原图。"
-                    f"两分钟内发送 /清空我的私聊图库 确认 {token}")
-        else:
-            pending = self.clear_requests.get(key)
-            if not pending or body != "确认 " + pending[1]:
-                raise ValueError("确认无效，请重新发送 /清空我的私聊图库。")
-            del self.clear_requests[key]
-            count = await asyncio.to_thread(gallery.clear, pending[2], lambda: self.check_binding(binding,dm))
-            text = f"已清空你的 {count} 张私聊原图。"
-        await event.send(event.plain_result(text))
 
     async def export_gallery(self, event, api, owner, mid, gallery, *, binding=None, dm=None, include_owned_group=False):
         if self.exporting is not None:
@@ -528,7 +652,12 @@ class NovelAIGroupDraw(Star):
             raise ValueError("未取得群消息标识，请重新发送 /导出图库。")
         self.exporting = owner.group_scope
         try:
-            output, count = await asyncio.to_thread(gallery.archive, include_owned_group=include_owned_group)
+            scope = digest(owner.group_scope)
+            await asyncio.to_thread(self.inventory.scan,scope)
+            await self.refresh_names(api,None if owner.studio else owner.group,scope)
+            rows = self.inventory.select(scope,digest(owner.user) if dm else None,None if dm and include_owned_group else bool(dm))
+            count = len(rows)
+            output = await asyncio.to_thread(self.inventory.pack,self.inventory.filenames(rows))
             with output:
                 size = os.fstat(output.fileno()).st_size
                 try:
@@ -549,10 +678,15 @@ class NovelAIGroupDraw(Star):
         finally:
             self.exporting = None
 
-    async def delivery_notice(self, event, api, group, mid, key, error):
+    async def delivery_notice(self, event, api, group, mid, key, error, code=None):
         rejected = content_rejected(error)
         reason = "QQ 内容审核未通过。" if rejected else "群消息发送失败。"
         text = "图片已生成，但未能送达：" + reason
+        if code:
+            buttons = [[("查看提示词","/查看提示词 "+code),("获取可复制文本","/复制提示词 "+code)]]
+            await self.menu(event,text,markdown_text(text),buttons,draft_menu=False,all_commands=True,seq=4)
+            return
+        text += " 本次提示词记录未保存。"
         detail = "QQ content rejected" if rejected else type(error).__name__
         logger.warning(f"groupdraw {key[:12]}: delivery failed ({detail})")
         try:
@@ -571,7 +705,7 @@ class NovelAIGroupDraw(Star):
         if dm:
             self.check_binding(binding,dm)
         if (not user or user in identifiers(self.config.get("blocked_users"))
-                or not matching_groups(self.config, group)):
+                or (not owner.studio and not matching_groups(self.config, group))):
             raise ValueError("当前群或账号没有绘图权限。")
         bindings = str(self.config.get("member_tokens") or "").strip()
         if bindings:
@@ -594,7 +728,7 @@ class NovelAIGroupDraw(Star):
             if shutil.disk_usage(self.gallery_root).free < MAX_BYTES + 128 * 1024 * 1024:
                 raise ValueError("VPS 剩余空间不足，请先释放空间再出图。本次未请求 NovelAI。")
             try:
-                limit = group_limit(self.config, group)
+                limit = int(self.config.get("studio_limit",100)) if owner.studio else group_limit(self.config, group)
                 self.budget.reserve(key, limit, group_scope=group_scope)
             except sqlite3.Error as error:
                 raise ValueError("额度记录暂时不可用，请稍后再试。") from error

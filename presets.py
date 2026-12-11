@@ -165,8 +165,15 @@ class Presets:
             catalog = self.catalog(db, member)
             selected = self.selection(db, member)
             page = 1
+            if verb=="删除" and member.studio:
+                preset = self.lookup(catalog,arg)
+                if preset.key in OFFICIAL:
+                    raise ValueError("官方预设只读。")
+                self.update_selection(db,member,selected,"停用",[preset.key])
+                db.execute("DELETE FROM group_preset WHERE scope=? AND local_no=?",(member.group_scope,preset.key[1:]))
+                return self.panel(self.catalog(db,member),self.selection(db,member),1)
             if verb in ("新建", "修改"):
-                if member.private:
+                if member.bound_private:
                     raise ValueError("请在绑定群里新建或修改共享预设。")
                 changes = parse_fields(lines[1:])
                 preset = self.save_group_preset(db, member, catalog, arg if verb == "修改" else None, arg, changes)
@@ -174,7 +181,7 @@ class Presets:
             if len(lines) > 1:
                 raise ValueError("请每次发送一条预设指令。")
             if verb == "详情":
-                return self.detail(self.lookup(catalog, arg), selected, private=member.private)
+                return self.detail(self.lookup(catalog, arg), selected, private=member.bound_private)
             if verb in ("启用", "停用", "全关"):
                 keys = [self.lookup(catalog, k).key for k in re.split(r"[\s,，]+", arg) if k]
                 if (verb == "全关" and keys) or (verb != "全关" and not keys):
@@ -186,11 +193,11 @@ class Presets:
                 if arg or not re.fullmatch(r"[1-9][0-9]{0,8}", verb):
                     raise ValueError("发送 /预设 打开列表，或用 /预设 详情 编号 查看内容。")
                 page = int(verb)
-            return self.panel(catalog, selected, page, private=member.private)
+            return self.panel(catalog, selected, page, private=member.bound_private)
 
     @staticmethod
     def save_group_preset(db, member, catalog, key, name, changes):
-        if member.private:
+        if member.bound_private:
             raise ValueError("请在绑定群里新建或修改共享预设。")
         if key is None:
             preset = Preset("", name, "", "")

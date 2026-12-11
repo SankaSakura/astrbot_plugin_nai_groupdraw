@@ -320,6 +320,8 @@ class DeepSeek:
 
     async def prepare(self, config, member, body, editing, receipt):
         valid(0 < len(body) <= 2000, "请在 DS 指令后填写不超过 2000 字的要求。")
+        if member.studio:
+            body = body.replace("画室预设", "本群预设").replace("个人预设", "本群预设")
         match = EDIT_TARGET.match(body)
         target = match[1].upper() if match else None
         with self.drafts.transaction() as db:
@@ -333,7 +335,7 @@ class DeepSeek:
                 self.reserve_call(db, member, receipt + ":tags")
                 self.reserve_call(db, member, receipt + ":review")
         context = {"request": request, "edit_target": target}
-        if member.private and editing:
+        if member.bound_private and editing:
             valid(not target and not CREATE.search(body), "请在绑定群里新建或修改共享预设。")
             context["shared_presets_read_only"] = True
         use_presets = (editing or MENTIONED_PRESET.search(body) or re.search(r"预设|\bpresets?\b", body, re.I)

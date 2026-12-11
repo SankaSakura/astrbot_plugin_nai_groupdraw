@@ -15,10 +15,15 @@ class GroupMember:
     group: str
     user: str
     private: bool = False
+    studio: bool = False
+
+    @property
+    def bound_private(self):
+        return self.private and not self.studio
 
     @property
     def draft_key(self):
-        return json.dumps([self.platform, self.bot, self.group, self.user], ensure_ascii=False)
+        return json.dumps(([self.platform, 'personal-studio', self.user, None, 'draft'] if self.studio else [self.platform, self.bot, self.group, self.user]), ensure_ascii=False)
 
     # Match the two identifiers already stored on group-scoped image records.
     @property
@@ -27,7 +32,7 @@ class GroupMember:
 
     @property
     def group_scope(self):
-        return json.dumps([self.platform, self.bot, self.group], ensure_ascii=False)
+        return json.dumps(([self.platform, 'personal-studio', self.user, None] if self.studio else [self.platform, self.bot, self.group]), ensure_ascii=False)
 
 
 class Drafts:
@@ -127,6 +132,10 @@ class Drafts:
             else:
                 row = db.execute("SELECT data FROM recipe WHERE owner=? AND group_scope=? AND private=? ORDER BY rowid DESC LIMIT 1",
                                  (member.history_owner, member.group_scope,member.private)).fetchone()
+            if not row and code and db.execute("SELECT 1 FROM sqlite_master WHERE name='cleared_recipe'").fetchone():
+                if db.execute("SELECT 1 FROM cleared_recipe WHERE id=? AND scope=? AND (private=0 OR (owner=? AND ?))",
+                              (code,member.group_scope,member.history_owner,member.private)).fetchone():
+                    raise ValueError("这张图的重画记录已清除。")
         if not row:
             if shared or code:
                 raise ValueError("找不到这张图的出图记录。记录可能不存在或已被删除。")

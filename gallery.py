@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import time
 import zipfile
 from contextlib import closing, contextmanager
 
@@ -37,6 +38,7 @@ class Gallery:
                 shutil.rmtree(staging)
             staging.mkdir()
             try:
+                (staging / ".generated").write_text(str(time.time_ns()), encoding="ascii")
                 if public_owner is not None:
                     owner_hash = hashlib.sha256(public_owner.encode()).hexdigest()
                     (staging / f".owner-{owner_hash}").touch()
