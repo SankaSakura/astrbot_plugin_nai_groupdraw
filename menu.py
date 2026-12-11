@@ -189,5 +189,5 @@ def button_payload(rows):
         {"id": f"draw_{i}_{j}", "render_data": {"label": label, "visited_label": label, "style": 1},
          "action": {"type": 2, "permission": {"type": 2}, "data": command,
                     "enter": command.startswith(("/查看提示词 ", "/导出全部图库 ")) or (command.startswith("/预设") and label not in ("新建预设", "编辑预设"))
-                    or label in ("删除", "按原设置重画", "用我的预设重画", "查看提示词", "覆盖草稿", "上一页", "下一页"), "unsupport_tips": "请发送对应指令"}}
+                    or label in ("重下本包", "下一包", "删除", "按原设置重画", "用我的预设重画", "查看提示词", "覆盖草稿", "上一页", "下一页"), "unsupport_tips": "请发送对应指令"}}
         for j, (label, command) in enumerate(row)]} for i, row in enumerate(rows)]}}

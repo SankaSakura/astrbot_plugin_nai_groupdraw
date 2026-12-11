@@ -97,16 +97,41 @@ class Cleanup:
             return db.execute("SELECT 1 FROM backup_proof WHERE job=? AND platform=? AND dm=? AND ok=1 AND expires>?",
                               (job["id"],job["platform"],dm,time.time())).fetchone() is not None
 
-    def begin(self, job, dm, part):
-        args = job["id"],dm,part
+    def check_delivery(self, ident, platform, part):
         with self.tx() as db:
+            if not db.execute("SELECT 1 FROM cleanup WHERE id=? AND platform=? AND state NOT IN ('done','cancel')",
+                              (ident,platform)).fetchone():
+                raise ValueError("该清理任务已经结束。")
+            if part and db.execute("SELECT 1 FROM delivery WHERE job=? AND part=? AND status='skipped'",
+                                   (ident,part)).fetchone():
+                raise ValueError("本次对你的私聊原图的清理已取消。")
+
+    def begin(self, job, dm, part, parts, requested):
+        # Cursor is the number of images already delivered, including for v1.24 jobs.
+        args = job["id"], dm, part
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM cleanup WHERE id=? AND state NOT IN ('done','cancel')",(job["id"],)).fetchone():
+                raise ValueError("该清理任务已经结束。")
             row = db.execute("SELECT cursor,status FROM delivery WHERE job=? AND recipient=? AND part=?",args).fetchone()
-            if row and row[1] in ("skipped","sending") or db.execute(
+            if (row and row[1]=="sending") or db.execute(
                     "SELECT 1 FROM delivery WHERE job=? AND part=? AND status='skipped'",(job["id"],part)).fetchone():
                 raise ValueError("本次删除已取消或文件正在发送。")
-            cursor = row[0] if row and row[1]=="more" else 0
-            db.execute("INSERT OR REPLACE INTO delivery VALUES (?,?,?,?,'sending',0)",(*args,cursor))
-        return cursor
+            cursor = row[0] if row else 0
+            ends = []
+            total = 0
+            for batch in parts:
+                total += len(batch)
+                ends.append(total)
+            if cursor and cursor not in ends:
+                raise ValueError("旧领取进度与分包清单不符，请取消本次清理并重新发起。")
+            completed = ends.index(cursor)+1 if cursor else 0
+            number = requested or min(completed+1, len(parts))
+            if not 1 <= number <= min(completed+1,len(parts)):
+                raise ValueError("请按顺序领取下一包；已收到的分包可单独重下。")
+            replay = number <= completed
+            if not replay:
+                db.execute("INSERT OR REPLACE INTO delivery VALUES (?,?,?,?,'sending',0)",(*args,cursor))
+            return number, ends[number-1], replay
 
     def sent(self, job, dm, part, cursor, last):
         now = time.time()
@@ -166,6 +191,8 @@ class Cleanup:
     def tick(self, restart=False, now=None, offline=False):
         now = time.time() if now is None else now
         with self.tx() as db:
+            db.execute("DELETE FROM archive_parts WHERE expires<=? OR job IN "
+                       "(SELECT id FROM cleanup WHERE state IN ('done','cancel'))", (now,))
             old = db.execute("SELECT stamp FROM cleanup_clock WHERE id=1").fetchone()
             gap = max(0,now-old[0]) if old else 0
             if restart or offline or gap>45:

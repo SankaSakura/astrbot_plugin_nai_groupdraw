@@ -161,8 +161,11 @@ async def send_archive(api, group, mid, file, size, name, *, dm=None, authorize=
     info = result.get("file_info")
     if not info:
         raise ValueError("QQ 未返回文件凭据。")
-    if dm:
+    if dm and authorize is None:
+        raise ValueError("未能核实私聊文件接收权限。")
+    if authorize is not None:
         authorize()
+    if dm:
         sent = await qq_request(api, "POST", path + "/messages", json={
             "msg_id": mid, "msg_seq": 1, "msg_type": 7, "content": " ", "media": {"file_info": info}})
     else:

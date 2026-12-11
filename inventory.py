@@ -1,5 +1,7 @@
 """Index immutable PNG batches in place and export selected, verified files."""
 import hashlib
+import json
+import time
 import os
 import re
 import shutil
@@ -39,6 +41,20 @@ class Inventory:
             db.execute("CREATE INDEX IF NOT EXISTS picture_scope ON picture(scope,who,private)")
             db.execute("CREATE TABLE IF NOT EXISTS gallery_member (scope TEXT, who TEXT, member TEXT, name TEXT, PRIMARY KEY(scope,who))")
             db.execute("CREATE TABLE IF NOT EXISTS gallery_scope (scope TEXT PRIMARY KEY, label TEXT)")
+
+            db.execute("CREATE TABLE IF NOT EXISTS archive_parts (token TEXT, audience TEXT, job TEXT, expires REAL, "
+                       "parts TEXT NOT NULL, PRIMARY KEY(token,audience))")
+
+    def archive_parts(self, token, audience, parts=None, *, job=None):
+        with self.transaction() as db:
+            now = time.time()
+            if parts is not None:
+                insert = "INSERT OR IGNORE" if job else "INSERT"
+                db.execute(f"{insert} INTO archive_parts VALUES (?,?,?,?,?)",
+                           (token,audience,job,None if job else now+86400,json.dumps(parts,ensure_ascii=False)))
+            row = db.execute("SELECT parts FROM archive_parts WHERE token=? AND audience=? AND (expires IS NULL OR expires>?)",
+                             (token,audience,now)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def observe(self, group_scope, label, member, name=""):
         scope = digest(group_scope)

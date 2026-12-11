@@ -2,7 +2,7 @@ import asyncio
 import os
 import re
 import secrets
-from dataclasses import dataclass
+import json
 import time
 from urllib.parse import quote
 
@@ -14,6 +14,7 @@ from .qq_gallery import field, qq_request, require_group_admin, send_archive
 
 
 ARCHIVE_PART_BYTES = 32 * 1024**2
+ARCHIVE_TITLES = {"all": "全部图库", "group": "本群图库", "mine": "私聊图库", "member": "个人图库"}
 
 
 def part_end(entries, start):
@@ -24,12 +25,14 @@ def part_end(entries, start):
     return end
 
 
-@dataclass
-class GalleryExport:
-    platform: str
-    recipient: str
-    token: str
-    parts: list
+def split_parts(entries):
+    parts = []
+    start = 0
+    while start < len(entries):
+        end = part_end(entries, start)
+        parts.append(entries[start:end])
+        start = end
+    return parts
 
 
 class BackupFlow:
@@ -56,79 +59,97 @@ class BackupFlow:
         except asyncio.TimeoutError:
             pass
 
-    async def prepare_global_export(self, api, platform, dm):
-        await asyncio.to_thread(self.inventory.scan)
-        rows = self.inventory.select()
-        if not rows:
-            raise ValueError("全部图库目前是空的。")
-
-        async def refresh_all():
+    async def named_parts(self, api, rows, global_export=False):
+        async def refresh():
             for scope in sorted({row[1] for row in rows}):
                 await self.refresh_names(api, self.scope_group(scope), scope)
-
         try:
-            await asyncio.wait_for(refresh_all(), timeout=4)
+            await asyncio.wait_for(refresh(), timeout=4)
         except asyncio.TimeoutError:
-            pass  # Use indexed names for the remaining scopes.
-        entries = self.inventory.filenames(rows, global_export=True)
-        parts = []
-        start = 0
-        while start < len(entries):
-            end = part_end(entries, start)
-            parts.append(entries[start:end])
-            start = end
-        return GalleryExport(platform, dm, secrets.token_hex(6), parts)
+            pass
+        return split_parts(self.inventory.filenames(rows, global_export=global_export))
 
-    async def export_all(self, event, dm, body):
+    async def send_part(self, event, dm, kind, token, parts, number, authorize, command):
+        api = getattr(getattr(event, "bot", None), "api", None)
+        mid = event.message_obj.message_id
+        if not api or not mid:
+            raise ValueError("未取得 QQ 文件接口或消息标识。")
+        filename = f"{ARCHIVE_TITLES[kind]}-{token}-第{number}包-共{len(parts)}包.zip"
+        authorize()
+        with await asyncio.to_thread(self.inventory.pack, parts[number-1]) as output:
+            authorize()
+            try:
+                await send_archive(api, event.get_group_id() or "", mid, output, os.fstat(output.fileno()).st_size,
+                                   filename, dm=dm, authorize=authorize)
+            except Exception as exc:
+                authorize()
+                raise ValueError(f"QQ 未确认第 {number} 包送达，原图仍在图库中。可重试 {command} {number}。") from exc
+
+    async def part_notice(self, event, dm, number, total, command, *, extra=(), note=""):
+        buttons = [("重下本包", f"{command} {number}")]
+        if number < total:
+            buttons.append(("下一包", f"{command} {number+1}"))
+        if extra:
+            buttons.extend(extra)
+        text = f"已发送第 {number}/{total} 包。" + note
+        await self.backup_notice(event, dm, text, [buttons])
+
+    async def export_gallery(self, event, owner, dm, action, body, binding=None):
+        global_export = action == "导出全部图库"
+        scope = None if global_export else digest(owner.group_scope)
+        who, private = None, None
+        if global_export:
+            kind = "all"
+        elif dm:
+            kind = "mine" if action == "导出私聊图库" else "member"
+            who = digest(owner.user)
+            private = True if kind == "mine" else None
+        else:
+            kind, private = "group", False
+
         def authorize():
-            if (event.get_group_id() or not dm or self.dm_id(event) != dm or dm != operator(self.config)
-                    or dm in identifiers(self.config.get("blocked_users"))):
-                raise ValueError("请由唯一总管理员在私聊中执行。")
+            if global_export:
+                if (event.get_group_id() or not dm or self.dm_id(event)!=dm or operator(self.config)!=dm
+                        or dm in identifiers(self.config.get("blocked_users"))):
+                    raise ValueError("请由唯一总管理员在私聊中执行。")
+            elif dm:
+                self.check_binding(binding, dm)
+            elif (not matching_groups(self.config, owner.group)
+                    or owner.user in identifiers(self.config.get("blocked_users"))):
+                raise ValueError("当前群或账号没有绘图权限。")
 
         authorize()
-        platform = event.get_platform_id()
-        mid = event.message_obj.message_id
-        api = getattr(getattr(event, "bot", None), "api", None)
-        if not api or not mid:
-            raise ValueError("未取得 QQ 私聊文件接口，请重新发送 /导出全部图库。")
+        audience = json.dumps(["export",owner.platform,action,scope,dm or owner.user,"dm" if dm else "group"])
         if self.exporting is not None:
             raise ValueError("机器人正在导出图库，请稍后再试。")
-        self.exporting = "global"
+        self.exporting = owner.group_scope
         try:
             if body:
                 match = re.fullmatch(r"([0-9a-f]{12})\s+([1-9][0-9]{0,8})", body)
-                export = self.global_export
-                if (not match or not export or export.platform != platform or export.recipient != dm
-                        or match[1] != export.token or int(match[2]) > len(export.parts)):
-                    raise ValueError("分包指令无效或已过期，请重新发送 /导出全部图库。")
-                number = int(match[2])
+                if not match:
+                    raise ValueError(f"分包指令无效，请单独发送 /{action}。")
+                token, number = match[1], int(match[2])
+                parts = self.inventory.archive_parts(token, audience)
+                if not parts or number > len(parts):
+                    raise ValueError(f"分包指令无效或已过期，请重新发送 /{action}。")
             else:
-                export = await self.prepare_global_export(api, platform, dm)
-                self.global_export = export
-                number = 1
-
+                await asyncio.to_thread(self.inventory.scan, scope)
+                rows = self.inventory.select(scope, who, private)
+                if not rows:
+                    raise ValueError("图库是空的。")
+                parts = await self.named_parts(getattr(getattr(event,"bot",None),"api",None), rows, global_export)
+                token, number = secrets.token_hex(6), 1
+                self.inventory.archive_parts(token, audience, parts)
+            command = f"/{action} {token}"
+            await self.send_part(event, dm, kind, token, parts, number, authorize, command)
             authorize()
-            total = len(export.parts)
-            filename = f"全部图库-{export.token}-第{number}包-共{total}包.zip"
-            command = f"/导出全部图库 {export.token}"
-            with await asyncio.to_thread(self.inventory.pack, export.parts[number - 1]) as output:
-                authorize()
-                try:
-                    await send_archive(api, "", mid, output, os.fstat(output.fileno()).st_size,
-                                       filename, dm=dm, authorize=authorize)
-                except Exception as exc:
-                    authorize()
-                    raise ValueError(f"QQ 未确认第 {number} 包送达，可重试 {command} {number}。") from exc
-            if number < total:
-                authorize()
-                following = f"{command} {number + 1}"
-                try:
-                    await self.backup_notice(event, dm, f"已发送第 {number}/{total} 包。领取下一包：{following}",
-                                             [[("下一包", following)]])
-                except Exception as exc:
-                    raise ValueError(f"第 {number} 包已发送。领取下一包请发送 {following}。") from exc
+            try:
+                await self.part_notice(event, dm, number, len(parts), command)
+            except Exception as exc:
+                raise ValueError(f"第 {number} 包已发送，可重下：{command} {number}。" +
+                                 (f"下一包：{command} {number+1}。" if number<len(parts) else "")) from exc
         except OSError as exc:
-            raise ValueError("无法读取导出清单中的原图或创建临时 ZIP，请重新发送 /导出全部图库。") from exc
+            raise ValueError(f"清单中的原图不可读取或无法创建 ZIP，请重新发送 /{action}。") from exc
         finally:
             self.exporting = None
 
@@ -152,16 +173,22 @@ class BackupFlow:
         mid = event.message_obj.message_id
         if not api or not mid:
             raise ValueError("无法发送领取说明，原图已保留。")
-        path = "/v2/users/"+quote(dm,safe="")+"/messages"
+        async def post(payload):
+            if dm:
+                path = "/v2/users/"+quote(dm,safe="")+"/messages"
+                return await qq_request(api,"POST",path,json=payload)
+            return await api.post_group_message(group_openid=event.get_group_id(), **payload)
+
         if rows and self.config.get("buttons",True):
             try:
-                res = await qq_request(api,"POST",path,json={"msg_type":2,"msg_id":mid,"msg_seq":2,
-                                       "markdown":{"content":markdown_text(text)},"keyboard":button_payload(rows)})
+                res = await post({"msg_type":2,"msg_id":mid,"msg_seq":2,"markdown":{"content":markdown_text(text)},
+                                  "keyboard":button_payload(rows)})
                 if field(res,"id"):
                     return
             except Exception:
                 pass
-        res = await qq_request(api,"POST",path,json={"msg_type":0,"msg_id":mid,"msg_seq":3,"content":text})
+        commands = [f"{label}：{command}" for row in rows for label,command in row]
+        res = await post({"msg_type":0,"msg_id":mid,"msg_seq":3,"content":"\n".join([text,*commands])})
         if not field(res,"id"):
             raise ValueError("QQ 未确认领取说明送达。")
 
@@ -220,14 +247,16 @@ class BackupFlow:
         if job["kind"]=="mine" and full or job["kind"]=="all" and not full:
             raise ValueError("请选择对应的个人或管理备份。")
         def authorize():
-            self.clean.job(ident,owner.platform)
+            self.clean.check_delivery(ident,owner.platform,None if full else part)
+            if dm != self.dm_id(event) or dm in identifiers(self.config.get("blocked_users")):
+                raise ValueError("备份领取权限已变化。")
             if full and not (dm==operator(self.config) or group_job and self.clean.authorized_admin(job,dm)):
                 raise ValueError("管理身份验证已过期，请重新领取管理备份。")
         if full and not is_root and not self.clean.authorized_admin(job,dm):
             if action!="领取管理备份":
                 authorize()
             token = self.clean.challenge(ident,owner.platform,dm)
-            await say(f"请本人在任务所属群发送 /领取管理备份 {ident} {token}，再回私聊领取。")
+            await say(f"请本人在任务所属群发送 /领取管理备份 {ident} {token}，再回私聊发送 /领取管理备份 {body}。")
             return
         part = "full" if full else self.clean.who(job,dm)
         if not part:
@@ -253,44 +282,40 @@ class BackupFlow:
             return
         if action not in ("领取备份","领取管理备份"):
             raise ValueError("请选择领取备份操作。")
-        rows = [r for r in job["manifest"] if full or r[3] and r[2]==part]
-        if not rows:
-            raise ValueError("本次任务中没有可领取的本人原图。")
-        cursor = self.clean.begin(job,dm,part)
-        try:
-            api = getattr(getattr(event,"bot",None),"api",None)
-            if not api:
-                raise ValueError("未取得 QQ 私聊文件接口。")
-            if job["kind"]!="all":
-                group = self.scope_group(job["scope"])
-                await self.refresh_names(api,group,job["scope"])
-            if job["kind"]=="all":
-                for s in {r[1] for r in rows}:
-                    await self.refresh_names(api,self.scope_group(s),s)
-            entries = self.inventory.filenames(rows,job["kind"]=="all")
+        if len(args)>2 or (len(args)==2 and not re.fullmatch(r"[1-9][0-9]{0,8}",args[1])):
+            raise ValueError("分包编号无效，请使用下载说明中的指令。")
+        requested = int(args[1]) if len(args)==2 else None
+        audience = "cleanup:"+part
+        parts = self.inventory.archive_parts(ident, audience)
+        if parts is None:
+            rows = [r for r in job["manifest"] if full or r[3] and r[2]==part]
+            if not rows:
+                raise ValueError("本次任务中没有可领取的本人原图。")
+            parts = await self.named_parts(getattr(getattr(event,"bot",None),"api",None), rows, job["kind"]=="all")
             if group_job:
-                entries = [(f".backup-data/{ident}/{path}",name,size) for path,name,size in entries]
-            end = part_end(entries, cursor)
-            with await asyncio.to_thread(self.inventory.pack,entries[cursor:end]) as output:
-                await send_archive(api,"",event.message_obj.message_id,output,os.fstat(output.fileno()).st_size,
-                                   f"图库-{ident}-{cursor+1}至{end}.zip",dm=dm,authorize=authorize)
-            last = end==len(entries)
-            dispute = ("/管理取消清理 " if full else "/个人取消清理 ")+ident
-            rows = [[("管理取消清理" if full else "个人取消清理",dispute)]]
-            if not last:
-                command = f"/{action} {ident}"
-                text = f"已发至第 {end} 张，共 {len(entries)} 张。继续领取：{command}。未收到：{dispute}"
-                rows[0].append(("下一包",command))
-            elif full:
-                command = "/备份收齐 "+ident
-                text = f"已发齐。核对后发送 {command}；如未收到，发送 {dispute}。"
-                rows[0].append(("备份已收齐",command))
-            else:
-                text = (f"原图已发齐。5 分钟内可发送 {dispute} 取消本次个人删除。" if job["kind"]=="mine" else
-                        f"原图已发齐。如未收到请发送 {dispute}。")
-            await self.backup_notice(event,dm,text,rows)
-            self.clean.sent(job,dm,part,end,last)
+                parts = [[(f".backup-data/{ident}/{path}",name,size) for path,name,size in batch] for batch in parts]
+            parts = self.inventory.archive_parts(ident, audience, parts, job=ident)
+        number, end, replay = self.clean.begin(job, dm, part, parts, requested)
+        command = f"/{action} {ident}"
+        kind = job["kind"] if full else "mine"
+        last = number == len(parts)
+        cancel = "管理取消清理" if full else "个人取消清理"
+        extra = [(cancel, f"/{cancel} {ident}")]
+        note = ""
+        if last and full:
+            extra.append(("备份已收齐",f"/备份收齐 {ident}"))
+            note = "请核对备份后再确认。"
+        elif last and job["kind"]=="mine":
+            note = "首次收齐后 5 分钟内可取消清理。"
+        try:
+            await self.send_part(event, dm, kind, ident, parts, number, authorize, command)
+            authorize()
+            await self.part_notice(event, dm, number, len(parts), command, extra=extra, note=note)
+            if not replay:
+                self.clean.sent(job, dm, part, end, last)
         except Exception as exc:
-            self.clean.object(job,dm,part)
-            raise ValueError("备份或领取说明未送达，相关原图已保留。") from exc
-
+            if not replay:
+                self.clean.object(job,dm,part)
+                raise ValueError("备份或领取说明未送达，相关原图已保留。") from exc
+            authorize()
+            raise ValueError(f"本包重下未完成，可重试 {command} {number}。如需取消清理，发送 /{cancel} {ident}。") from exc

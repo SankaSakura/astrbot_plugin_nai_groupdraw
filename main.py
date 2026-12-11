@@ -95,7 +95,6 @@ class NovelAIGroupDraw(BackupFlow, Star):
         self.gallery_root = data / "gallery"
         self.gallery_root.mkdir(exist_ok=True, parents=True)
         self.exporting = None
-        self.global_export = None
         self.budget = Budget(data / "budget.sqlite3")
         self.drafts = Drafts(data / "drafts.sqlite3")
         self.bindings = Bindings(self.drafts.transaction)
@@ -370,7 +369,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
             elif action=="清空全部记录":
                 await say(self.accounts.history(origin,dm,body,time.time()))
             elif action=="导出全部图库":
-                await self.export_all(event, dm, body)
+                await self.export_gallery(event, owner, dm, action, body)
             elif not body:
                 await self.start_cleanup(event,"all",owner,dm)
             else:
@@ -456,8 +455,10 @@ class NovelAIGroupDraw(BackupFlow, Star):
                     await say("私聊原图归属当前绑定群。清理群图库时，本群管理员可领取含这些原图的备份。总管理员可私聊导出全部原图。")
                     with self.drafts.transaction() as db:
                         db.execute("INSERT OR IGNORE INTO gallery_notice VALUES (?,?)",(origin,dm))
-        if not dm or owner.studio:
-            self.inventory.observe(owner.group_scope,"个人画室" if owner.studio else self.group_name(group),user,name)
+        # A bound DM supplies the verified member ID for QQ nickname lookups,
+        # while only group messages update the cached group nickname.
+        self.inventory.observe(owner.group_scope, "个人画室" if owner.studio else self.group_name(group),
+                               user, name if not dm or owner.studio else "")
         if not owner.studio:
             with self.drafts.transaction() as db:
                 db.execute("INSERT OR REPLACE INTO gallery_route VALUES (?,?)",(scope,group))
@@ -473,16 +474,11 @@ class NovelAIGroupDraw(BackupFlow, Star):
             if (dm and action == "导出图库") or action in ("导出私聊图库","清空个人图库","清空个人记录"):
                 if not dm:
                     raise ValueError("请在与机器人的私聊中操作个人私聊记录。")
-                if action != "清空个人图库" and body:
-                    raise ValueError(f"请单独发送 /{action}。")
-                gallery = Gallery(self.gallery_root, owner.group_scope, owner.user)
                 if action in ("导出图库","导出私聊图库"):
-                    api = getattr(getattr(event, "bot", None), "api", None)
-                    if not api or not mid:
-                        raise ValueError("未取得 QQ 私聊文件发送接口或消息标识，请重新发送。")
-                    await self.export_gallery(event, api, owner, mid, gallery, binding=binding, dm=dm,
-                                              include_owned_group=(action == "导出图库"))
+                    await self.export_gallery(event, owner, dm, action, body, binding)
                 elif action == "清空个人记录":
+                    if body:
+                        raise ValueError("请单独发送 /清空个人记录。")
                     await say(f"已清除 {self.drafts.clear_private_history(owner)} 条个人私聊提示词和重画记录。")
                 else:
                     if body:
@@ -505,10 +501,10 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 await self.menu(event, *self.presets.command(owner, body), draft_menu=False, all_commands=True)
                 return
             if action in ("图库权限", "导出图库", "清空群聊图库", "清空群聊记录"):
-                if body:
+                if body and action != "导出图库":
                     await say(f"请单独发送 /{action}。")
                     return
-                api, permission = await require_group_admin(
+                _, permission = await require_group_admin(
                     event, group, user, group_entries, operator(self.config))
                 if action == "图库权限":
                     await say(permission + "，可以导出图库、清空群聊图库和清空群聊记录。")
@@ -517,14 +513,13 @@ class NovelAIGroupDraw(BackupFlow, Star):
                     count = self.drafts.clear_group_history(owner)
                     await say(f"已清除本群 {count} 条提示词和重画记录。原图与个人草稿已保留。")
                     return
-                gallery = Gallery(self.gallery_root, owner.group_scope)
                 if action == "清空群聊图库":
                     if self.exporting == owner.group_scope:
                         await say("本群图库正在导出，文件发送结束后可以清空。")
                         return
                     await self.start_cleanup(event,"group",owner,None)
                 else:
-                    await self.export_gallery(event, api, owner, mid, gallery)
+                    await self.export_gallery(event, owner, None, action, body)
                 return
             if action == "删除角色":
                 if not re.fullmatch(r"[1-6]", body):
@@ -557,7 +552,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
                     data = text.encode("utf-8")
                     try:
                         await send_archive(api, group, mid, io.BytesIO(data), len(data), f"提示词-{code}.txt",
-                                           dm=dm, authorize=lambda: self.check_binding(binding, dm))
+                                           dm=dm, authorize=(lambda: self.check_binding(binding, dm)) if dm else None)
                     except ValueError:
                         raise
                     except Exception as exc:
@@ -672,39 +667,6 @@ class NovelAIGroupDraw(BackupFlow, Star):
             await say("读写绘图数据失败，请检查 VPS 数据目录和磁盘空间。")
 
 
-
-    async def export_gallery(self, event, api, owner, mid, gallery, *, binding=None, dm=None, include_owned_group=False):
-        if self.exporting is not None:
-            raise ValueError("机器人正在导出图库，请稍后再试。")
-        if not mid:
-            raise ValueError("未取得群消息标识，请重新发送 /导出图库。")
-        self.exporting = owner.group_scope
-        try:
-            scope = digest(owner.group_scope)
-            await asyncio.to_thread(self.inventory.scan,scope)
-            await self.refresh_names(api,None if owner.studio else owner.group,scope)
-            rows = self.inventory.select(scope,digest(owner.user) if dm else None,None if dm and include_owned_group else bool(dm))
-            count = len(rows)
-            output = await asyncio.to_thread(self.inventory.pack,self.inventory.filenames(rows))
-            with output:
-                size = os.fstat(output.fileno()).st_size
-                try:
-                    if dm:
-                        self.check_binding(binding,dm)
-                        title = "我的绑定群图库" if include_owned_group else "我的私聊图库"
-                        await send_archive(api, owner.group, mid, output, size, f"{title}-{count}张.zip",
-                                           dm=dm, authorize=lambda: self.check_binding(binding,dm))
-                    else:
-                        await send_archive(api, owner.group, mid, output, size, f"本群图库-{count}张.zip")
-                except Exception as error:
-                    logger.warning(f"QQ gallery delivery failed ({type(error).__name__}; {size} bytes)")
-                    if dm:
-                        self.check_binding(binding,dm)
-                        raise ValueError("QQ 未确认私聊文件送达，原图仍在你的私聊图库。") from error
-                    raise ValueError(f"本群 {count} 张原图已打包（{size / 1048576:.1f} MiB），"
-                                     "但 QQ 未确认文件送达。请检查群文件权限和单文件大小限制。原图仍在图库中。") from error
-        finally:
-            self.exporting = None
 
     async def delivery_notice(self, event, api, group, mid, key, error, code=None):
         rejected = content_rejected(error)
