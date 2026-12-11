@@ -1,13 +1,35 @@
 import asyncio
 import os
+import re
+import secrets
+from dataclasses import dataclass
 import time
 from urllib.parse import quote
 
 from .inventory import digest, display_name
 from .management import operator
 from .quota import matching_groups
-from .menu import button_payload, markdown_text
+from .menu import button_payload, identifiers, markdown_text
 from .qq_gallery import field, qq_request, require_group_admin, send_archive
+
+
+ARCHIVE_PART_BYTES = 32 * 1024**2
+
+
+def part_end(entries, start):
+    end, size = start, 0
+    while end < len(entries) and (end == start or size + entries[end][2] <= ARCHIVE_PART_BYTES):
+        size += entries[end][2]
+        end += 1
+    return end
+
+
+@dataclass
+class GalleryExport:
+    platform: str
+    recipient: str
+    token: str
+    parts: list
 
 
 class BackupFlow:
@@ -33,6 +55,82 @@ class BackupFlow:
             await asyncio.wait_for(refresh(),timeout=4)
         except asyncio.TimeoutError:
             pass
+
+    async def prepare_global_export(self, api, platform, dm):
+        await asyncio.to_thread(self.inventory.scan)
+        rows = self.inventory.select()
+        if not rows:
+            raise ValueError("全部图库目前是空的。")
+
+        async def refresh_all():
+            for scope in sorted({row[1] for row in rows}):
+                await self.refresh_names(api, self.scope_group(scope), scope)
+
+        try:
+            await asyncio.wait_for(refresh_all(), timeout=4)
+        except asyncio.TimeoutError:
+            pass  # Use indexed names for the remaining scopes.
+        entries = self.inventory.filenames(rows, global_export=True)
+        parts = []
+        start = 0
+        while start < len(entries):
+            end = part_end(entries, start)
+            parts.append(entries[start:end])
+            start = end
+        return GalleryExport(platform, dm, secrets.token_hex(6), parts)
+
+    async def export_all(self, event, dm, body):
+        def authorize():
+            if (event.get_group_id() or not dm or self.dm_id(event) != dm or dm != operator(self.config)
+                    or dm in identifiers(self.config.get("blocked_users"))):
+                raise ValueError("请由唯一总管理员在私聊中执行。")
+
+        authorize()
+        platform = event.get_platform_id()
+        mid = event.message_obj.message_id
+        api = getattr(getattr(event, "bot", None), "api", None)
+        if not api or not mid:
+            raise ValueError("未取得 QQ 私聊文件接口，请重新发送 /导出全部图库。")
+        if self.exporting is not None:
+            raise ValueError("机器人正在导出图库，请稍后再试。")
+        self.exporting = "global"
+        try:
+            if body:
+                match = re.fullmatch(r"([0-9a-f]{12})\s+([1-9][0-9]{0,8})", body)
+                export = self.global_export
+                if (not match or not export or export.platform != platform or export.recipient != dm
+                        or match[1] != export.token or int(match[2]) > len(export.parts)):
+                    raise ValueError("分包指令无效或已过期，请重新发送 /导出全部图库。")
+                number = int(match[2])
+            else:
+                export = await self.prepare_global_export(api, platform, dm)
+                self.global_export = export
+                number = 1
+
+            authorize()
+            total = len(export.parts)
+            filename = f"全部图库-{export.token}-第{number}包-共{total}包.zip"
+            command = f"/导出全部图库 {export.token}"
+            with await asyncio.to_thread(self.inventory.pack, export.parts[number - 1]) as output:
+                authorize()
+                try:
+                    await send_archive(api, "", mid, output, os.fstat(output.fileno()).st_size,
+                                       filename, dm=dm, authorize=authorize)
+                except Exception as exc:
+                    authorize()
+                    raise ValueError(f"QQ 未确认第 {number} 包送达，可重试 {command} {number}。") from exc
+            if number < total:
+                authorize()
+                following = f"{command} {number + 1}"
+                try:
+                    await self.backup_notice(event, dm, f"已发送第 {number}/{total} 包。领取下一包：{following}",
+                                             [[("下一包", following)]])
+                except Exception as exc:
+                    raise ValueError(f"第 {number} 包已发送。领取下一包请发送 {following}。") from exc
+        except OSError as exc:
+            raise ValueError("无法读取导出清单中的原图或创建临时 ZIP，请重新发送 /导出全部图库。") from exc
+        finally:
+            self.exporting = None
 
     async def start_cleanup(self,event,kind,owner,dm):
         scope = digest(owner.group_scope) if kind!="all" else None
@@ -172,10 +270,7 @@ class BackupFlow:
             entries = self.inventory.filenames(rows,job["kind"]=="all")
             if group_job:
                 entries = [(f".backup-data/{ident}/{path}",name,size) for path,name,size in entries]
-            end, size = cursor,0
-            while end<len(entries) and (end==cursor or size+entries[end][2]<=32*1024**2):
-                size += entries[end][2]
-                end += 1
+            end = part_end(entries, cursor)
             with await asyncio.to_thread(self.inventory.pack,entries[cursor:end]) as output:
                 await send_archive(api,"",event.message_obj.message_id,output,os.fstat(output.fileno()).st_size,
                                    f"图库-{ident}-{cursor+1}至{end}.zip",dm=dm,authorize=authorize)

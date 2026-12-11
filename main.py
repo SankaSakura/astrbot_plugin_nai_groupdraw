@@ -21,7 +21,7 @@ from astrbot.api.star import Context, Star, StarTools
 
 from .drawing import DIRECTIONS, build_request
 from .deepseek import DeepSeek, request_options
-from .menu import Draft, ENTRY, FIELD, HELP, HELP_MARKDOWN, MULTILINE_EDIT, button_payload, field_key, identifiers, markdown_text
+from .menu import Draft, ENTRY, FIELD, HELP, HELP_MARKDOWN, MULTILINE_EDIT, button_payload, field_key, identifiers, markdown_text, prompt_buttons
 
 from .quota import Budget, group_limit, matching_groups, migrate_groups, studio_limit
 from .drafts import Drafts, GroupMember
@@ -95,6 +95,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
         self.gallery_root = data / "gallery"
         self.gallery_root.mkdir(exist_ok=True, parents=True)
         self.exporting = None
+        self.global_export = None
         self.budget = Budget(data / "budget.sqlite3")
         self.drafts = Drafts(data / "drafts.sqlite3")
         self.bindings = Bindings(self.drafts.transaction)
@@ -361,13 +362,15 @@ class NovelAIGroupDraw(BackupFlow, Star):
         binding = None
         if not group and not dm:
             raise ValueError("未能核实 QQ 私聊身份。")
-        if action in ("群管理","清空全部记录","清空全部图片"):
+        if action in ("群管理","清空全部记录","清空全部图片","导出全部图库"):
             if not dm or dm!=operator(self.config):
                 raise ValueError("请由唯一总管理员在私聊中执行。")
             if action=="群管理":
                 await say(self.accounts.manage(origin,body,self.config))
             elif action=="清空全部记录":
                 await say(self.accounts.history(origin,dm,body,time.time()))
+            elif action=="导出全部图库":
+                await self.export_all(event, dm, body)
             elif not body:
                 await self.start_cleanup(event,"all",owner,dm)
             else:
@@ -407,7 +410,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 with self.drafts.transaction() as db:
                     verified = db.execute("SELECT dm FROM dm_binding WHERE platform=? AND grp=? AND member=?", (origin,group,user)).fetchone()[0]
                 self.clean.identity(origin,digest(owner.group_scope),verified,digest(user))
-                await say(f"已绑定到「{self.group_name(group)}」，有效至 {self.expiry(expires)}。私聊出图计入该群额度。清群时本群管理员可领取含私聊图的完整备份。")
+                await say(f"已绑定到「{self.group_name(group)}」，有效至 {self.expiry(expires)}。私聊出图计入该群额度。清群时本群管理员可领取含私聊图的完整备份。总管理员可私聊导出全部原图。")
             elif group or body:
                 raise ValueError(f"请私聊单独发送 /{action}。")
             elif action == "解绑群":
@@ -450,7 +453,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 with self.drafts.transaction() as db:
                     notified = db.execute("SELECT 1 FROM gallery_notice WHERE platform=? AND dm=?",(origin,dm)).fetchone()
                 if not notified:
-                    await say("私聊原图归属当前绑定群。清理群图库时，本群管理员和总管理员可以在私聊领取含这些原图的备份。")
+                    await say("私聊原图归属当前绑定群。清理群图库时，本群管理员可领取含这些原图的备份。总管理员可私聊导出全部原图。")
                     with self.drafts.transaction() as db:
                         db.execute("INSERT OR IGNORE INTO gallery_notice VALUES (?,?)",(origin,dm))
         if not dm or owner.studio:
@@ -661,7 +664,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 await self.delivery_notice(event, api, group, mid, key, error, code)
             else:
                 if code:
-                    rows = [[("查看提示词","/查看提示词 "+code),("获取可复制文本","/复制提示词 "+code),("覆盖草稿","/覆盖草稿 "+code)]]
+                    rows = [prompt_buttons(code)]
                     await self.menu(event,"本次图片操作","本次图片操作",rows,draft_menu=False,all_commands=True,seq=4)
         except ValueError as error:
             await say(str(error))
@@ -708,7 +711,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
         reason = "QQ 内容审核未通过。" if rejected else "群消息发送失败。"
         text = "图片已生成，但未能送达：" + reason
         if code:
-            buttons = [[("查看提示词","/查看提示词 "+code),("获取可复制文本","/复制提示词 "+code),("覆盖草稿","/覆盖草稿 "+code)]]
+            buttons = [prompt_buttons(code)]
             await self.menu(event,text,markdown_text(text),buttons,draft_menu=False,all_commands=True,seq=4)
             return
         text += " 本次提示词记录未保存。"

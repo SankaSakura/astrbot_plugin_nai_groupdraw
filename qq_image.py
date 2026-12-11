@@ -6,7 +6,7 @@ import aiohttp
 from astrbot.api import logger
 from yarl import URL
 
-from .menu import button_payload
+from .menu import button_payload, prompt_buttons
 
 
 async def put_png(url, image):
@@ -42,7 +42,7 @@ async def send_image_card(api, group, member, message_id, image, size, code, *, 
             text = f'<qqbot-at-user id="{escape(str(member), quote=True)}" />\n\n' + text
         keyboard = button_payload([
             [("按原设置重画", "/原设置重画 " + code), ("用我的预设重画", "/我的预设重画 " + code)],
-            [("查看提示词", "/查看提示词 " + code), ("获取可复制文本", "/复制提示词 " + code), ("覆盖草稿", "/覆盖草稿 " + code)],
+            prompt_buttons(code),
         ])
         payload = dict(msg_type=2, msg_id=message_id, msg_seq=2, markdown={"content": text}, keyboard=keyboard)
         if dm:

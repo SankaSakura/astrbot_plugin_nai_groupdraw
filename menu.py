@@ -4,7 +4,7 @@ from html import escape
 
 from .drawing import DIRECTIONS, Drawing
 
-ENTRY = r"^[/／]?(群管理|开通画室|清空全部图片|清空全部记录|领取备份|领取管理备份|公布领取|取消清理|备份收齐|个人取消清理|管理取消清理|复制提示词|标识|绑定群|当前绑定|解绑群|导出私聊图库|清空个人图库|图库权限|预设|画图|草稿|出图|测试引用|清空个人记录|原设置重画|我的预设重画|再出一张|再来一张|查看提示词|覆盖草稿|删除角色|清空群聊图库|导出图库|清空群聊记录|清空草稿|清空|取消画图)(?=\s|$)"
+ENTRY = r"^[/／]?(群管理|开通画室|导出全部图库|清空全部图片|清空全部记录|领取备份|领取管理备份|公布领取|取消清理|备份收齐|个人取消清理|管理取消清理|复制提示词|标识|绑定群|当前绑定|解绑群|导出私聊图库|清空个人图库|图库权限|预设|画图|草稿|出图|测试引用|清空个人记录|原设置重画|我的预设重画|再出一张|再来一张|查看提示词|覆盖草稿|删除角色|清空群聊图库|导出图库|清空群聊记录|清空草稿|清空|取消画图)(?=\s|$)"
 LABEL = r"(画面正向|画面负向|画面|正向|正面|负面|负向|反向|角色([1-6])(正向|正面|负面|负向|反向)?)"
 FIELD = re.compile(LABEL + r"(?:[：:]\s*|\s+|$)([\s\S]*)")
 MULTILINE_EDIT = re.compile(LABEL + r"[ \t]+")
@@ -38,6 +38,7 @@ HELP_GROUPS = {
     ],
     "管理员指令": [
         ("/群管理", "唯一总管理员私聊开通群、授权或冻结画室、调整群或个人的 24 小时上限"),
+        ("/导出全部图库", "唯一总管理员私聊导出所有群聊、绑定群私聊和独立画室原图，图库保留"),
         ("/清空全部图片", "总管理员私聊收齐完整备份后确认删除"),
         ("/清空全部记录", "总管理员私聊确认清除全部历史提示词和重画记录"),
         ("/清空群聊图库", "管理员私聊领取含群聊和私聊原图的完整备份，确认并公布后开放领取 24 小时。私聊 /管理取消清理 任务号 可终止整个任务"),
@@ -179,10 +180,14 @@ class Draft:
             md_title = f'<qqbot-at-user id="{escape(str(mention_id), quote=True)}" />' + suffix
         return (*self.text(title, preview=preview, markdown_title=md_title), rows)
 
+def prompt_buttons(code):
+    return [("查看提示词", f"/查看提示词 {code}"), ("覆盖草稿", f"/覆盖草稿 {code}")]
+
+
 def button_payload(rows):
     return {"content": {"rows": [{"buttons": [
         {"id": f"draw_{i}_{j}", "render_data": {"label": label, "visited_label": label, "style": 1},
          "action": {"type": 2, "permission": {"type": 2}, "data": command,
-                    "enter": command.startswith("/查看提示词 ") or (command.startswith("/预设") and label not in ("新建预设", "编辑预设"))
+                    "enter": command.startswith(("/查看提示词 ", "/导出全部图库 ")) or (command.startswith("/预设") and label not in ("新建预设", "编辑预设"))
                     or label in ("删除", "按原设置重画", "用我的预设重画", "查看提示词", "覆盖草稿", "上一页", "下一页"), "unsupport_tips": "请发送对应指令"}}
         for j, (label, command) in enumerate(row)]} for i, row in enumerate(rows)]}}
