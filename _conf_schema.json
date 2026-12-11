@@ -130,7 +130,7 @@
     "type": "bool",
     "description": "启用 /DS整理、/DS出图 和 /DS提问",
     "default": false,
-    "hint": "只在使用 DS 指令时调用。提问会发送问题与选中的附图，并可联网搜索。"
+    "hint": "只在使用 DS 指令时调用。回复消息时会将匹配到的引用文字发送给 DeepSeek。提问也会发送选中的图片，并可联网搜索。"
   },
   "deepseek_api_key": {
     "type": "string",

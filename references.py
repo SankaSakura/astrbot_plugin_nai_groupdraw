@@ -1,4 +1,4 @@
-"""Prepare image attachments from the current QQ message for NovelAI."""
+"""Resolve a QQ reply and prepare image attachments for NovelAI."""
 import asyncio
 import base64
 import io
@@ -16,6 +16,7 @@ from .qq_gallery import field
 
 MODES = {"角色": "character", "画风": "style", "服装": "costume", "角色+画风": "character&style"}
 MAX_BYTES = 16 * 1024 * 1024
+MAX_QUOTE_CHARS = 4000
 
 
 def attachment_urls(attachments):
@@ -44,9 +45,14 @@ def quote_ids(raw):
     if isinstance(ext, dict):
         ref_idx = ext.get("ref_msg_idx")
     else:
-        ref_idx = next((s.partition("=")[2] for s in ext
-                        if isinstance(s, str) and s.startswith("ref_msg_idx=")), None)
-    return ref_id, ref_idx
+        if isinstance(ext, str):
+            ext = [ext]
+        indices = {s.partition("=")[2] for s in ext
+                   if isinstance(s, str) and s.startswith("ref_msg_idx=")}
+        if len(indices) > 1:
+            raise ValueError("QQ 返回了多个引用索引，请重新回复一条消息。")
+        ref_idx = next(iter(indices), None)
+    return tuple(str(value) if value is not None else "" for value in (ref_id, ref_idx))
 
 
 def image_urls(event):
@@ -66,11 +72,47 @@ def component_images(parts):
 
 
 @dataclass
-class QuotedImage:
+class QuotedMessage:
     urls: list
     problem: str
     explicit: bool
     located: bool = False
+    text: str = ""
+
+    @property
+    def image_problem(self):
+        if self.problem:
+            return self.problem
+        if not self.urls:
+            return "引用内容没有结构化图片附件"
+        if not all(self.urls):
+            return "QQ 未提供完整的图片下载地址"
+        return ""
+
+
+def quoted_text(content):
+    if not isinstance(content, str):
+        return ""
+    # QQ sometimes renders media placeholders and attachment details as text.
+    content = re.sub(r"(?m)^[ \t]*\[附件\d*\]\s*类型[：:][^\n]*", "", content)
+    content = re.sub(r"<(?:qqbot-at-user|qqbot-at-everyone)\b[^>]*?/>|<@!?[^>]+>", "@成员", content)
+    return re.sub(r"\[图片\d*\]", "", content).strip()
+
+
+def matching_reply(event, ref_id, ref_idx):
+    from astrbot.api import message_components as components
+    replies = [part for part in getattr(event.message_obj, "message", []) or []
+               if isinstance(part, getattr(components, "Reply", ()))
+               and field(part, "id") and str(part.id) in (ref_id, ref_idx)]
+    return replies[0] if len(replies) == 1 else None
+
+
+def reply_text(reply):
+    content = field(reply, "message_str") or field(reply, "text")
+    if not content:
+        from astrbot.api.message_components import Plain
+        content = "".join(part.text for part in field(reply, "chain") or [] if isinstance(part, Plain))
+    return quoted_text(content)
 
 
 def inspect_quote(event):
@@ -78,33 +120,58 @@ def inspect_quote(event):
     ref_id, ref_idx = quote_ids(raw)
     elements = field(raw, "msg_elements") or []
     if not (ref_id or ref_idx):
-        detail = ("收到消息上下文，但没有原消息 ID 或引用索引，无法定位原图。" if elements
-                  else "未收到可定位的引用，请长按图片选「回复」后再 @机器人。")
-        return QuotedImage([], detail, False)
-    targets = [e for e in elements if
-               (ref_idx and field(e, "msg_idx") == ref_idx) or
-               (ref_id and ref_id in (field(e, "message_id"), field(e, "id"), field(e, "msg_idx")))]
-    if (not targets and ref_id and str(field(raw, "message_type")) == "103" and len(elements) == 1
-            and not any(field(elements[0], key) for key in ("msg_idx", "message_id", "id"))):
+        detail = ("收到消息上下文，但没有原消息 ID 或引用索引，无法定位原图或原文。" if elements
+                  else "未收到可定位的引用，请长按原消息选「回复」后再发送指令。")
+        return QuotedMessage([], detail, False)
+
+    targets = []
+    for element in elements:
+        idx = field(element, "msg_idx")
+        ids = (field(element, "message_id"), field(element, "id"), idx)
+        if ((ref_idx and idx is not None and str(idx) == ref_idx) or
+                (ref_id and any(str(value) == ref_id for value in ids if value is not None))):
+            targets.append(element)
+    if (not targets and ref_id and not ref_idx and str(field(raw, "message_type")) == "103"
+            and len(elements) == 1 and all(field(elements[0], key) in (None, "") for key in ("msg_idx", "message_id", "id"))):
         targets = elements
-    from astrbot.api import message_components as components
-    replies = [part for part in getattr(event.message_obj, "message", []) or []
-               if isinstance(part, getattr(components, "Reply", ()))
-               and field(part, "id") and field(part, "id") in (ref_id, ref_idx)]
-    reply = replies[0] if len(replies) == 1 else None
-    if len(targets) > 1 or (not targets and reply is None):
-        return QuotedImage([], "QQ 提供了引用索引，但未返回可唯一匹配的原消息。", True)
+    # AstrBot can build Reply from the first context item, even if QQ points
+    # to a different item. Never use that component to guess between messages.
+    unmatched = "QQ 提供了引用索引，但未返回可唯一匹配的原消息。"
+    if elements and len(targets) != 1:
+        return QuotedMessage([], unmatched, True)
     target = targets[0] if targets else None
-    urls = attachment_urls(field(target, "attachments")) or component_images(field(reply, "chain"))
-    issues = []
-    if not urls:
-        issues.append("引用内容没有结构化图片附件")
-    elif not all(urls):
-        issues.append("QQ 未提供完整的图片下载地址")
-    original_group = field(target, "group_openid")
-    if original_group and original_group != event.get_group_id():
-        issues.append("原图来自其他群")
-    return QuotedImage(urls, "，".join(issues), True, located=True)
+    if ref_idx and field(target, "msg_idx") is not None and str(field(target, "msg_idx")) != ref_idx:
+        return QuotedMessage([], unmatched, True)
+    if field(target, "group_openid") and field(target, "group_openid") != event.get_group_id():
+        return QuotedMessage([], "原消息来自其他群", True)
+
+    reply = matching_reply(event, ref_id, ref_idx) if len(elements) <= 1 else None
+    if target is None and reply is None:
+        return QuotedMessage([], unmatched, True)
+    text = quoted_text(field(target, "content"))
+    urls = attachment_urls(field(target, "attachments"))
+    if reply:
+        text = text or reply_text(reply)
+        urls = urls or component_images(field(reply, "chain"))
+    problem = "" if text or urls else "QQ 未返回可读取的原文或图片附件"
+    return QuotedMessage(urls, problem, True, located=True, text=text)
+
+
+def ds_quote(event, body):
+    quote = inspect_quote(event)
+    if quote.explicit and quote.problem:
+        raise ValueError(quote.problem.rstrip("。") + "。请重新回复，或把原文粘贴在指令后。")
+    if len(quote.text) > MAX_QUOTE_CHARS:
+        raise ValueError(f"引用原文超过 {MAX_QUOTE_CHARS} 字，请选取需要的部分粘贴在指令后。")
+    if not quote.text and not quote.urls:
+        # An unindexed context can accompany an ordinary standalone command.
+        # Never guess its first message, even for a bare "画出来".
+        needs_quote = re.search(r"这段话|这段文字|这句话|引用的?(?:原文|文字|文本|说法)|上面这段", body)
+        bare_request = re.fullmatch(r"(?:请|帮我)?(?:画出来|事实核查|核查一下|核查|这是真的吗)[。？?！!]*", body)
+        missing_context = not body and field(raw_message(event), "msg_elements")
+        if (missing_context or bare_request or (needs_quote and not re.search(r"[:：\n「“]", body))) and not image_urls(event):
+            raise ValueError("未收到可定位的引用文字，请回复原消息，或把原文粘贴在指令后。")
+    return quote
 
 
 def reference_mode(body):

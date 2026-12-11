@@ -26,7 +26,7 @@ from .menu import Draft, ENTRY, FIELD, HELP, HELP_MARKDOWN, MULTILINE_EDIT, butt
 from .quota import Budget, group_limit, matching_groups, migrate_groups, studio_limit
 from .drafts import Drafts, GroupMember
 from .presets import Presets
-from .references import MODES, image_urls, inspect_quote, raw_message, reference_parameters
+from .references import MODES, ds_quote, image_urls, inspect_quote, raw_message, reference_parameters
 from .qq_image import send_image_card
 from .bindings import Bindings
 from .gallery import Gallery
@@ -487,15 +487,18 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 return
             if action == "测试引用":
                 quote = inspect_quote(event)
-                if quote.problem:
+                text_note = f"已读取引用文字 {len(quote.text)} 字。" if quote.text else ""
+                if quote.text and not quote.urls:
+                    await say(f"引用测试通过：已定位原消息，识别到 0 个图片附件。{text_note}")
+                elif quote.image_problem:
                     result = f"已定位原消息，识别到 {len(quote.urls)} 个图片附件。" if quote.located else ""
-                    await say(f"引用测试：{result}{quote.problem.rstrip('。')}。")
+                    await say(f"引用测试：{result}{text_note}{quote.image_problem.rstrip('。')}。")
                 else:
                     if self.lock.locked():
                         raise ValueError("机器人正在处理图片，请稍后再测试。")
                     async with self.lock:
                         await reference_parameters(quote.urls, "")
-                    await say(f"引用测试通过：已读取原消息中的 {len(quote.urls)} 张图片。请再次回复原图发送 /出图 参考模式：服装。")
+                    await say(f"引用测试通过：已读取原消息中的 {len(quote.urls)} 张图片。{text_note}请再次回复原图发送 /出图 参考模式：服装。")
                 return
             if action == "预设":
                 await self.menu(event, *self.presets.command(owner, body), draft_menu=False, all_commands=True)
@@ -563,6 +566,7 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 return
             original_settings = action in ("原设置重画", "再出一张", "再来一张")
             reference_body = body if action == "出图" else None
+            ds_reference = None
             key = hashlib.sha256(json.dumps(receipt).encode()).hexdigest()
             if action in ("DS整理", "DS出图", "DS提问"):
                 if not self.config.get("deepseek_enabled", False):
@@ -577,12 +581,18 @@ class NovelAIGroupDraw(BackupFlow, Star):
                         self.check_binding(binding,dm)
                     await say(result)
                     return
+                ds_reference = ds_quote(event, body)
+                if ds_reference.text and not body:
+                    if editing:
+                        raise ValueError("请写明整理目标，例如 /ds整理 把这段话改写成画面正向。")
+                    body = "请把引用原文描绘的场景画出来。"
                 if owner.studio and editing:
                     body = body.replace("个人预设","本群预设").replace("画室预设","本群预设")
                 ds_config = {"deepseek_model": self.config.get("deepseek_model"),
                              "deepseek_api_key": self.config.get("deepseek_api_key"),
                              "_ds_think": "--思考" in options, "_ds_web": "--联网" in options}
-                prepared = await self.deepseek.prepare(ds_config, owner, body, editing, key)
+                prepared = await self.deepseek.prepare(ds_config, owner, body, editing, key,
+                                                       quoted_text=ds_reference.text)
                 if dm:
                     self.check_binding(binding,dm)
                 if (not self.config.get("deepseek_enabled", False) or (not owner.studio and not matching_groups(self.config, group))
@@ -619,7 +629,8 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 draft.presets = self.presets.snapshot(owner)
                 draft.original_request = None
             images = await self.request_image(event, draft, key, owner, acknowledge=True,
-                                              reference_body=reference_body, binding=binding, dm=dm)
+                                              reference_body=reference_body, binding=binding, dm=dm,
+                                              ds_reference=ds_reference)
             image = images[0]
             try:
                 gallery = Gallery(self.gallery_root, owner.group_scope, owner.user if dm else None)
@@ -690,7 +701,8 @@ class NovelAIGroupDraw(BackupFlow, Star):
         except Exception as notice_error:
             logger.warning(f"groupdraw {key[:12]}: failure notice failed ({type(notice_error).__name__})")
 
-    async def request_image(self, event, draft, key, owner, acknowledge, reference_body=None, binding=None, dm=None):
+    async def request_image(self, event, draft, key, owner, acknowledge, reference_body=None,
+                            binding=None, dm=None, ds_reference=None):
         user, group, group_scope = owner.user, owner.group, owner.group_scope
         if dm:
             self.check_binding(binding,dm)
@@ -728,10 +740,10 @@ class NovelAIGroupDraw(BackupFlow, Star):
                     urls = image_urls(event)
                     source = "本条附图"
                     if not urls:
-                        quote = inspect_quote(event)
-                        if quote.explicit:
-                            if quote.problem:
-                                raise ValueError("引用图片不可用：" + quote.problem + "。本次未出图。")
+                        quote = ds_reference or inspect_quote(event)
+                        if quote.explicit and (not ds_reference or quote.urls):
+                            if quote.image_problem:
+                                raise ValueError("引用图片不可用：" + quote.image_problem.rstrip("。") + "。本次未出图。")
                             urls = quote.urls
                             source = "引用图片"
                     payload["parameters"].update(await reference_parameters(urls, reference_body))
@@ -739,13 +751,15 @@ class NovelAIGroupDraw(BackupFlow, Star):
                 if acknowledge:
                     params = payload["parameters"]
                     notice = f"正在画{draft.direction} · V5 · {params['width']}×{params['height']} · {params['steps']} 步"
+                    if ds_reference and ds_reference.text:
+                        notice += f" · 已读取引用文字 {len(ds_reference.text)} 字"
                     if reference_body is not None:
                         descriptions = params.get("director_reference_descriptions", [])
                         if descriptions:
                             mode = descriptions[0]["caption"]["base_caption"]
                             label = next(name for name, code in MODES.items() if code == mode)
                             notice += f" · {label}参考 {len(descriptions)} 张（{source}）"
-                        else:
+                        elif not (ds_reference and ds_reference.text):
                             notice += " · 本条消息未收到参考图"
                     await event.send(event.plain_result(notice))
                 if dm:
