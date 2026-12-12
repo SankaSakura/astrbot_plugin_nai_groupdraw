@@ -1,5 +1,10 @@
 name: astrbot_plugin_nai_groupdraw
 display_name: 群聊画图
-desc: QQ 群内使用画稿和按钮生成 NovelAI V5 Full 图片。
-version: v1.27.0
+desc: QQ 群和画室支持 NAI 出图排队、额度查询、图库统计和管理员运行面板。
+version: v1.28.0
 author: SankaSakura
+views:
+  - name: status
+    target: plugin_page
+    title: 运行状态
+    description: 查看出图队列、调用次数、内存、磁盘和参考图缓存

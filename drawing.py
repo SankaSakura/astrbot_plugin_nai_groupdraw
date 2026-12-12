@@ -3,6 +3,45 @@ from dataclasses import dataclass
 
 SIZES = {"竖图": (832, 1216), "横图": (1216, 832)}
 DIRECTIONS = {"横": "横图", "横图": "横图", "横向": "横图", "竖": "竖图", "竖图": "竖图", "竖向": "竖图"}
+MODES = {"角色": "character", "画风": "style", "服装": "costume", "角色+画风": "character&style"}
+
+
+def saved_reference_mode(request):
+    """Recover the mode from new snapshots and from pre-beta.6 requests."""
+    params = (request or {}).get("parameters", {})
+    descriptions = params.get("director_reference_descriptions") or []
+    if not descriptions and not params.get("director_reference_images"):
+        return None
+    item = descriptions[0] if isinstance(descriptions, list) and descriptions else {}
+    caption = item.get("caption") if isinstance(item, dict) else None
+    code = caption.get("base_caption") if isinstance(caption, dict) else "character"
+    if code == "outfit":
+        code = "costume"
+    return next((name for name, value in MODES.items() if value == code), "角色")
+
+
+def text_request(request):
+    """Drop all reference inputs, including parallel lists and legacy media."""
+    params = {name: value for name, value in request["parameters"].items()
+              if not name.startswith(("director_reference_", "reference_"))
+              and name not in ("image", "images", "mask")}
+    return {**{k: request[k] for k in ("input", "action", "model") if k in request},
+            "parameters": params}
+
+
+def history_request(request):
+    if request is None:
+        return None
+    clean = text_request(request)
+    mode = saved_reference_mode(request)
+    if mode:
+        # Store just a canonical mode marker. Never copy the original caption,
+        # URL, attachment ID, or image. Rebuild lists from the live reference set.
+        clean["parameters"]["director_reference_descriptions"] = [
+            {"caption": {"base_caption": MODES[mode], "char_captions": []}}]
+    return clean
+
+
 @dataclass
 class Drawing:
     direction: str
@@ -16,17 +55,9 @@ def build_request(drawing, original_request=None):
         old_seed = original_request["parameters"].get("seed")
         if seed == old_seed:
             seed = (seed + 1) % 2**32
-        params = {**original_request["parameters"], "seed": seed}
-        # v1.12.0–1 saved the UI's English name instead of the V5 wire value.
-        descriptions = params.get("director_reference_descriptions")
-        if descriptions:
-            descriptions = list(descriptions)
-            for index, item in enumerate(descriptions):
-                cap = item["caption"]
-                if cap.get("base_caption") == "outfit":
-                    descriptions[index] = {**item, "caption": {**cap, "base_caption": "costume"}}
-            params["director_reference_descriptions"] = descriptions
-        return {**original_request, "parameters": params}
+        payload = text_request(original_request)
+        payload["parameters"]["seed"] = seed
+        return payload
     def caption(base, side):
         return {"base_caption": base, "char_captions": [
             {"char_caption": pair[side], "centers": [{"x": 0.5, "y": 0.5}]}

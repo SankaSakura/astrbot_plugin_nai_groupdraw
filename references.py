@@ -1,21 +1,20 @@
-"""Resolve a QQ reply and prepare image attachments for NovelAI."""
+"""Resolve QQ replies and prepare attachments for NovelAI and DeepSeek."""
 import asyncio
-import base64
-import io
-import math
+import ipaddress
 import re
+import socket
 import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import aiohttp
-from PIL import Image, ImageOps
+from aiohttp.resolver import ThreadedResolver
 
+from .drawing import MODES
+from .image_input import IMAGE_SLOT, MAX_BYTES, MAX_SOURCE_BYTES, encode_image
 from .qq_gallery import field
 
 
-MODES = {"角色": "character", "画风": "style", "服装": "costume", "角色+画风": "character&style"}
-MAX_BYTES = 16 * 1024 * 1024
 MAX_QUOTE_CHARS = 4000
 
 
@@ -50,9 +49,16 @@ def quote_ids(raw):
         indices = {s.partition("=")[2] for s in ext
                    if isinstance(s, str) and s.startswith("ref_msg_idx=")}
         if len(indices) > 1:
-            raise ValueError("QQ 返回了多个引用索引，请重新回复一条消息。")
+            raise ValueError("引用不明确，请只回复一条消息。")
         ref_idx = next(iter(indices), None)
     return tuple(str(value) if value is not None else "" for value in (ref_id, ref_idx))
+
+
+def reply_envelope(event, raw):
+    # QQ sometimes omits the target ID on an actual reply. Unindexed
+    # msg_elements alone can also accompany a standalone keyboard command.
+    return bool(field(raw, "message_reference") or str(field(raw, "message_type")) == "103"
+                or (getattr(event, "message_str", "") or "").lstrip().startswith("[引用消息"))
 
 
 def image_urls(event):
@@ -60,9 +66,14 @@ def image_urls(event):
     urls = attachment_urls(field(raw, "attachments"))
     # A flattened chain can contain a quoted image indistinguishable from a
     # current attachment. Prefer its actual envelope on reply events.
-    if urls or field(raw, "msg_elements") or str(field(raw, "message_type")) == "103" or any(quote_ids(raw)):
-        return urls
-    return component_images(getattr(event.message_obj, "message", []))
+    if not (urls or field(raw, "msg_elements") or reply_envelope(event, raw) or any(quote_ids(raw))):
+        urls = component_images(getattr(event.message_obj, "message", []))
+    rendered = (getattr(event, "message_str", "") or "").lstrip()
+    if not urls and (field(raw, "attachments") or rendered.startswith(("[附件", "[图片"))):
+        raise ValueError("未读取到图片，请重新附图。")
+    if urls and not all(urls):
+        raise ValueError("图片地址不完整，请重新附图。")
+    return urls
 
 
 def component_images(parts):
@@ -84,9 +95,9 @@ class QuotedMessage:
         if self.problem:
             return self.problem
         if not self.urls:
-            return "引用内容没有结构化图片附件"
+            return "引用消息中没有图片"
         if not all(self.urls):
-            return "QQ 未提供完整的图片下载地址"
+            return "图片地址不完整"
         return ""
 
 
@@ -115,15 +126,7 @@ def reply_text(reply):
     return quoted_text(content)
 
 
-def inspect_quote(event):
-    raw = raw_message(event)
-    ref_id, ref_idx = quote_ids(raw)
-    elements = field(raw, "msg_elements") or []
-    if not (ref_id or ref_idx):
-        detail = ("收到消息上下文，但没有原消息 ID 或引用索引，无法定位原图或原文。" if elements
-                  else "未收到可定位的引用，请长按原消息选「回复」后再发送指令。")
-        return QuotedMessage([], detail, False)
-
+def _quote_target(event, raw, elements, ref_id, ref_idx):
     targets = []
     for element in elements:
         idx = field(element, "msg_idx")
@@ -136,41 +139,62 @@ def inspect_quote(event):
         targets = elements
     # AstrBot can build Reply from the first context item, even if QQ points
     # to a different item. Never use that component to guess between messages.
-    unmatched = "QQ 提供了引用索引，但未返回可唯一匹配的原消息。"
+    unmatched = "无法定位原消息。"
     if elements and len(targets) != 1:
-        return QuotedMessage([], unmatched, True)
+        return None, unmatched
     target = targets[0] if targets else None
     if ref_idx and field(target, "msg_idx") is not None and str(field(target, "msg_idx")) != ref_idx:
-        return QuotedMessage([], unmatched, True)
+        return None, unmatched
     if field(target, "group_openid") and field(target, "group_openid") != event.get_group_id():
-        return QuotedMessage([], "原消息来自其他群", True)
+        return None, "原消息来自其他群"
+    return target, ""
 
+
+def inspect_quote(event):
+    raw = raw_message(event)
+    ref_id, ref_idx = quote_ids(raw)
+    elements = field(raw, "msg_elements") or []
+    if not (ref_id or ref_idx):
+        if reply_envelope(event, raw):
+            return QuotedMessage([], "无法定位原消息。", True)
+        detail = ("无法定位原消息，请重新回复。" if elements
+                  else "请回复原消息发送指令。")
+        return QuotedMessage([], detail, False)
+
+    target, problem = _quote_target(event, raw, elements, ref_id, ref_idx)
+    if problem:
+        return QuotedMessage([], problem, True)
     reply = matching_reply(event, ref_id, ref_idx) if len(elements) <= 1 else None
     if target is None and reply is None:
-        return QuotedMessage([], unmatched, True)
+        return QuotedMessage([], "无法定位原消息。", True)
     text = quoted_text(field(target, "content"))
     urls = attachment_urls(field(target, "attachments"))
     if reply:
         text = text or reply_text(reply)
         urls = urls or component_images(field(reply, "chain"))
-    problem = "" if text or urls else "QQ 未返回可读取的原文或图片附件"
+    problem = "" if text or urls else "引用消息中没有可读取的文字或图片"
     return QuotedMessage(urls, problem, True, located=True, text=text)
 
 
 def ds_quote(event, body):
+    direct = image_urls(event)
     quote = inspect_quote(event)
     if quote.explicit and quote.problem:
-        raise ValueError(quote.problem.rstrip("。") + "。请重新回复，或把原文粘贴在指令后。")
+        if direct and body:
+            return QuotedMessage([], "", False)
+        raise ValueError(quote.problem.rstrip("。") + "，请重新引用或粘贴原文。")
+    if not direct and quote.urls and quote.image_problem:
+        raise ValueError(quote.image_problem.rstrip("。") + "，请重新附图。")
     if len(quote.text) > MAX_QUOTE_CHARS:
-        raise ValueError(f"引用原文超过 {MAX_QUOTE_CHARS} 字，请选取需要的部分粘贴在指令后。")
+        raise ValueError(f"引用超过 {MAX_QUOTE_CHARS} 字，请截取所需段落。")
     if not quote.text and not quote.urls:
         # An unindexed context can accompany an ordinary standalone command.
         # Never guess its first message, even for a bare "画出来".
         needs_quote = re.search(r"这段话|这段文字|这句话|引用的?(?:原文|文字|文本|说法)|上面这段", body)
         bare_request = re.fullmatch(r"(?:请|帮我)?(?:画出来|事实核查|核查一下|核查|这是真的吗)[。？?！!]*", body)
         missing_context = not body and field(raw_message(event), "msg_elements")
-        if (missing_context or bare_request or (needs_quote and not re.search(r"[:：\n「“]", body))) and not image_urls(event):
-            raise ValueError("未收到可定位的引用文字，请回复原消息，或把原文粘贴在指令后。")
+        if (missing_context or bare_request or (needs_quote and not re.search(r"[:：\n「“]", body))) and not direct:
+            raise ValueError("未收到引用，请回复原消息或粘贴原文。")
     return quote
 
 
@@ -183,53 +207,75 @@ def reference_mode(body):
     if value == "风格":
         value = "画风"
     if value not in MODES:
-        raise ValueError("参考模式可填：" + "、".join(MODES) + "。例如 /出图 参考模式：服装")
+        raise ValueError("用法：/出图 参考模式：服装\n可选：" + "、".join(MODES))
     return MODES[value]
 
 
-def encode_image(data):
-    try:
-        with Image.open(io.BytesIO(data)) as source:
-            if source.width * source.height > 24_000_000:
-                raise ValueError("参考图超过 2400 万像素，请缩小后重发。")
-            image = ImageOps.exif_transpose(source).convert("RGBA")
-        sizes = ((1024, 1536), (1472, 1472), (1536, 1024))
-        ratio = image.width / image.height
-        size = min(sizes, key=lambda wh: abs(math.log(ratio * wh[1] / wh[0])))
-        fitted = ImageOps.contain(image, size, Image.Resampling.LANCZOS)
-        canvas = Image.new("RGB", size)
-        canvas.paste(fitted, ((size[0] - fitted.width) // 2, (size[1] - fitted.height) // 2), fitted)
-        output = io.BytesIO()
-        canvas.save(output, format="PNG")
-        return base64.b64encode(output.getvalue()).decode("ascii")
-    except (OSError, Image.DecompressionBombError, SyntaxError) as error:
-        raise ValueError("参考图读取失败，请重新附上可打开的图片。") from error
-
-
 async def fetch_image(session, url, remaining):
-    if not isinstance(url, str) or not url.strip():
-        raise ValueError("QQ 未提供参考图地址，请重新附图。")
-    url = url.strip()
-    if url.startswith("//"):
-        url = "https:" + url
-    elif "://" not in url:
-        url = "https://" + url
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
-        raise ValueError("QQ 参考图地址不可用，请重新附图。")
-    url = parts._replace(scheme="https").geturl()
+    """Enforce the aggregate source limit even for chunked downloads."""
+    url = _qq_image_url(url)
     try:
         async with session.get(url, allow_redirects=False) as response:
             if response.status != 200:
-                raise ValueError("QQ 参考图下载失败，请重新附图。")
+                raise ValueError("参考图下载失败，请重新附图。")
+            if response.content_length is not None and response.content_length > remaining:
+                raise ValueError("图片合计超过 32 MiB，请压缩后重发。")
             data = bytearray()
             async for block in response.content.iter_chunked(65536):
                 if len(data) + len(block) > remaining:
-                    raise ValueError("参考图合计超过 16 MiB，请缩小图片后重发。")
+                    raise ValueError("图片合计超过 32 MiB，请压缩后重发。")
                 data.extend(block)
             return data
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-        raise ValueError("QQ 参考图下载失败，请重新附图。") from error
+        raise ValueError("参考图下载失败，请重新附图。") from error
+
+
+def _qq_image_host(host):
+    return bool(host and re.fullmatch(r"[a-z0-9.-]+", host)
+                and (host.endswith(".qpic.cn") or host in {
+                    "qpic.cn", "q.qq.com", "qqbot.ugcimg.cn", "pic.c2c.qq.com",
+                    "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn",
+                }))
+
+
+def _qq_image_url(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("缺少参考图地址，请重新附图。")
+    value = value.strip()
+    if value.startswith("//"):
+        value = "https:" + value
+    elif "://" not in value:
+        value = "https://" + value
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        if (parsed.scheme not in ("http", "https") or not _qq_image_host(host)
+                or parsed.netloc.lower() not in (host, host + ":443")
+                or "\\" in value or any(ord(c) < 32 for c in value)):
+            raise ValueError
+    except ValueError:
+        raise ValueError("仅支持 QQ 图片附件，请重新附图。") from None
+    return parsed._replace(scheme="https", netloc=host, fragment="").geturl()
+
+
+class _QQImageResolver(ThreadedResolver):
+    """Pin the public addresses actually used for the request, without a second lookup."""
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        if not _qq_image_host(host):
+            raise OSError("Unknown QQ attachment host")
+        addresses = await super().resolve(host, port, family)
+        for address in addresses:
+            ip = ipaddress.ip_address(address["host"])
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                raise OSError("Invalid QQ attachment address")
+        return addresses
+
+
+def qq_image_session():
+    connector = aiohttp.TCPConnector(resolver=_QQImageResolver(), use_dns_cache=False)
+    return aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=25),
+                                 trust_env=False)
 
 
 async def reference_parameters(urls, body):
@@ -237,17 +283,23 @@ async def reference_parameters(urls, body):
         return {}
     mode = reference_mode(body)
     images = []
-    remaining = MAX_BYTES
+    remaining = MAX_SOURCE_BYTES
     encoded_size = 0
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+    async with qq_image_session() as session:
         for url in urls:
-            data = await fetch_image(session, url, remaining)
-            remaining -= len(data)
-            encoded = await asyncio.to_thread(encode_image, data)
+            async with IMAGE_SLOT:
+                data = await fetch_image(session, url, remaining)
+                remaining -= len(data)
+                encoded = await asyncio.to_thread(encode_image, data)
+                del data
             encoded_size += len(encoded)
             if encoded_size > 2 * MAX_BYTES:
-                raise ValueError("参考图编码后过大，请减少本次附图。")
+                raise ValueError("参考图编码后合计超过 32 MiB，请减少附图。")
             images.append(encoded)
+    return reference_payload(images, mode)
+
+
+def reference_payload(images, mode):
     return {
         "director_reference_images": images,
         "director_reference_descriptions": [

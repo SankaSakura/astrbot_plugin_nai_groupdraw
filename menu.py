@@ -2,47 +2,34 @@ import re
 from dataclasses import dataclass, field
 from html import escape
 
+from .admin_menu import NAVIGATION, PREFILL_USAGE
 from .drawing import DIRECTIONS, Drawing
 
-ENTRY = r"^[/／]?(群管理|开通画室|导出全部图库|清空全部图片|清空全部记录|领取备份|领取管理备份|公布领取|取消清理|备份收齐|个人取消清理|管理取消清理|复制提示词|标识|绑定群|当前绑定|解绑群|导出私聊图库|清空个人图库|图库权限|预设|画图|草稿|出图|测试引用|清空个人记录|原设置重画|我的预设重画|再出一张|再来一张|查看提示词|覆盖草稿|删除角色|清空群聊图库|导出图库|清空群聊记录|清空草稿|清空|取消画图)(?=\s|$)"
+ENTRY = r"^[/／]?(额度|取消排队|管理|画室管理|服务器状态|图库统计|群管理|开通画室|导出全部图库|清空全部图片|清空全部记录|领取备份|领取管理备份|公布领取|取消清理|备份收齐|个人取消清理|管理取消清理|复制提示词|标识|绑定群|当前绑定|解绑群|导出私聊图库|清空个人图库|图库权限|预设|画图|草稿|出图|测试引用|清空个人记录|原设置重画|我的预设重画|再出一张|再来一张|查看提示词|覆盖草稿|删除角色|清空群聊图库|导出图库|清空群聊记录|清空草稿|清空|取消画图)(?=\s|$)"
 LABEL = r"(画面正向|画面负向|画面|正向|正面|负面|负向|反向|角色([1-6])(正向|正面|负面|负向|反向)?)"
 FIELD = re.compile(LABEL + r"(?:[：:]\s*|\s+|$)([\s\S]*)")
 MULTILINE_EDIT = re.compile(LABEL + r"[ \t]+")
 HELP_GROUPS = {
-    "群绑定和私聊": [
-        ("/绑定群", "在白名单群 @机器人发送。首次绑定、在同群续期 48 小时，或切换到此群"),
-        ("/当前绑定", "绑定后私聊发送，核对群名和到期时间，再用 /出图"),
-        ("/解绑群", "私聊发送，解除当前绑定"),
-        ("/导出图库", "私聊可下载本人在绑定群的群聊和私聊原图；群内供管理员导出全群群聊原图"),
-        ("/导出私聊图库", "在私聊下载本人归属当前绑定群的私聊原图 ZIP"),
-        ("/开通画室", "已获独立画室资格时，私聊发送即解除原群绑定并切换"),
-        ("/领取备份", "私聊发送任务号，领取本人的私聊原图。可用 /个人取消清理 任务号 保留自己的原图"),
-        ("/清空个人图库", "私聊发齐 ZIP 后 5 分钟无异议才删除，可点「个人取消清理」保留原图"),
-        ("/清空个人记录", "在私聊清除本人归属当前绑定群的私聊提示词和重画记录"),
+    "绘图": [
+        ("/画图", "编辑草稿"),
+        ("/预设", "选择或编辑预设"),
+        ("/出图", "用草稿生成 NAI 图片，可附图或回复图片"),
+        ("/再来一张", "按上次的 NAI 设置重画"),
+        ("/清空草稿", "清空当前草稿，保留历史记录"),
     ],
-    "绘图与个人设置": [
-        ("/画图", "打开你的绘图草稿，也可发送 /草稿"),
-        ("/测试引用", "回复原消息，检查可读取的文字字数和图片附件"),
-        ("/出图", "用当前草稿出图，可直接附图或回复本群图片"),
-        ("/再来一张", "无需找回图卡，按本人在当前群聊或私聊最近一次出图的设置重新生成"),
-        ("/预设", "选择画风和质量预设，或编辑本群预设"),
-        ("/标识", "群内查看群标识，私聊查看本人的用户标识"),
-        ("/图库权限", "查看你在本群的图库管理权限"),
+    "DeepSeek": [
+        ("/ds提问 问题", "可附图或回复消息"),
+        ("/ds整理 要求", "调整草稿或预设"),
+        ("/ds出图 描述", "生成提示词并用 NAI 出图"),
     ],
-    "DeepSeek 指令（DS 大小写均可）": [
-        ("/ds提问", "可附图、回复文字或图片。回复文字单发 /ds提问 默认联网核查，只读，不扣出图额度"),
-        ("/ds整理", "改个人草稿、开关预设或编辑本群预设。例如 /ds整理 把这段话改写成画面正向"),
-        ("/ds出图", "给出主体或回复原文直接画，默认竖图、不套预设。例如 /ds出图 把这段话画成水彩画"),
-        ("--联网", "核对角色、服饰和提示词；N/P 编号只查本群预设。放在任一 DS 指令后、正文前"),
-        ("--思考", "本次启用深度思考，可单用或组合。例如 /ds出图 --联网 --思考 画碧蓝航线的拉菲"),
-    ],
-    "管理员指令": [
-        ("/群管理", "唯一总管理员私聊开通群、授权或冻结画室、调整群或个人的 24 小时上限"),
-        ("/导出全部图库", "唯一总管理员私聊导出所有群聊、绑定群私聊和独立画室原图，图库保留"),
-        ("/清空全部图片", "总管理员私聊收齐完整备份后确认删除"),
-        ("/清空全部记录", "总管理员私聊确认清除全部历史提示词和重画记录"),
-        ("/清空群聊图库", "管理员私聊领取含群聊和私聊原图的完整备份，确认并公布后开放领取 24 小时。私聊 /管理取消清理 任务号 可终止整个任务"),
-        ("/清空群聊记录", "清除本群所有人的提示词和重画记录，保留原图和草稿"),
+    "常用操作": [
+        ("/额度", "查看近 24 小时的用量和剩余名额"),
+        ("/取消排队", "取消当前会话中自己的等待任务"),
+        ("/导出图库", "私聊导出本人原图，群管理员可导出群聊原图"),
+        ("/绑定群", "在群内绑定或续期，私聊有效期 48 小时"),
+        ("/标识", "查看群标识或私聊标识"),
+        ("/管理", "总管理员私聊使用"),
+        ("/帮助", "查看常用指令"),
     ],
 }
 
@@ -112,15 +99,15 @@ class Draft:
         return Draft(self.direction, fields)
 
     def history_text(self):
-        text, _ = self.text(f"草稿提示词（原图：{self.direction}）", preview=False)
-        lines = [text, "", "预设提示词（出图时）"]
+        text, _ = self.text(f"草稿提示词 · {self.direction}", preview=False)
+        if not self.presets:
+            return text
+        lines = [text, "", "出图预设"]
         for preset in self.presets:
             lines.append(f"{preset['key']} · {preset['name']}")
             for side, label in (("positive", "正向"), ("negative", "负向")):
                 if preset[side]:
                     lines.append(f"{label}：{preset[side]}")
-        if not self.presets:
-            lines.append("无")
         return "\n".join(lines)
 
     def roles(self):
@@ -173,21 +160,46 @@ class Draft:
                      ("出图", "/出图 参考模式：角色"), ("清空", "/清空草稿")])
         if len(roles) > 3:
             rows[-1].append(("上一页", "/草稿 1") if start else ("下一页", "/草稿 2"))
-        suffix = f"的草稿：{self.direction}"
+        suffix = f"的草稿 · {self.direction}"
         title = (display_name or "你") + suffix
         md_title = None
         if not display_name and mention_id:
             md_title = f'<qqbot-at-user id="{escape(str(mention_id), quote=True)}" />' + suffix
         return (*self.text(title, preview=preview, markdown_title=md_title), rows)
 
+def plain_commands(rows):
+    """Show command arguments when QQ buttons are unavailable."""
+    commands = []
+    for row in rows:
+        for _, command in row:
+            if len(rows) > 1 and command.startswith(("/预设 启用 ", "/预设 停用 ", "/预设 详情 ")):
+                command = command.rsplit(" ", 1)[0] + " 编号"
+            command = PREFILL_USAGE.get(command, command)
+            if command not in commands:
+                commands.append(command)
+    return "\n".join(commands)
+
+
 def prompt_buttons(code):
     return [("查看提示词", f"/查看提示词 {code}"), ("覆盖草稿", f"/覆盖草稿 {code}")]
+
+
+def _send_on_tap(label, command):
+    if command in NAVIGATION or command in ("/额度", "/取消排队", "/导出图库 全部", "/导出私聊图库"):
+        return True
+    if command.startswith("/取消排队 ") and len(command.split()) == 2:
+        return True
+    if command.startswith(("/查看提示词 ", "/导出全部图库 ")):
+        return True
+    if command.startswith("/预设") and label not in ("新建预设", "编辑预设"):
+        return True
+    return label in ("重下本包", "下一包", "删除", "按原设置重画", "用我的预设重画",
+                     "查看提示词", "覆盖草稿", "上一页", "下一页")
 
 
 def button_payload(rows):
     return {"content": {"rows": [{"buttons": [
         {"id": f"draw_{i}_{j}", "render_data": {"label": label, "visited_label": label, "style": 1},
          "action": {"type": 2, "permission": {"type": 2}, "data": command,
-                    "enter": command.startswith(("/查看提示词 ", "/导出全部图库 ")) or (command.startswith("/预设") and label not in ("新建预设", "编辑预设"))
-                    or label in ("重下本包", "下一包", "删除", "按原设置重画", "用我的预设重画", "查看提示词", "覆盖草稿", "上一页", "下一页"), "unsupport_tips": "请发送对应指令"}}
+                    "enter": _send_on_tap(label, command), "unsupport_tips": "请发送对应指令"}}
         for j, (label, command) in enumerate(row)]} for i, row in enumerate(rows)]}}

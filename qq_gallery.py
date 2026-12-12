@@ -14,6 +14,23 @@ def field(obj, key):
     return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
 
+def verified_sender(event, dm):
+    """Match the adapter's sender to the author of the QQ event."""
+    from .references import raw_message
+
+    if event.get_platform_name() != "qq_official" or not event.get_platform_id():
+        return False
+    raw = raw_message(event)
+    author = field(raw, "author")
+    group, sender = event.get_group_id(), event.get_sender_id()
+    if group:
+        member = field(author, "member_openid") or field(author, "id")
+        return bool(not dm and sender and member and field(raw, "group_openid") == group
+                    and sender in (member, field(author, "id")) and event.get_self_id())
+    return bool(dm and not field(raw, "group_openid") and
+                field(author, "user_openid") == dm and sender == dm)
+
+
 def retain_event_roles():
     """Keep QQ's author role when older botpy models discard it during parsing."""
     try:
@@ -63,11 +80,11 @@ async def require_group_admin(event, group, user, group_entries, global_admins=N
     member_id = field(author, "member_openid") or field(author, "id")
     if (not api or field(payload, "group_openid") != group
             or not member_id or user not in (member_id, field(author, "id"))):
-        raise ValueError("无法核实你在本群的 QQ 身份，操作未执行。")
+        raise ValueError("无法确认群成员身份，请在本群重新发送指令。")
     if user in identifiers(global_admins):
-        return api, "你是插件总管理员"
+        return api, "已确认你是总管理员"
     role = field(author, "member_role")
-    lookup_note = "QQ 未返回可识别的群角色"
+    lookup_note = "无法识别 QQ 群角色"
     if role not in ("owner", "admin", "member"):
         path = f"/v2/groups/{quote(group, safe='')}/members/{quote(member_id, safe='')}"
         try:
@@ -80,15 +97,15 @@ async def require_group_admin(event, group, user, group_entries, global_admins=N
             logger.info(f"{lookup_note} ({type(error).__name__})")
         else:
             if field(member, "member_openid") not in (None, member_id):
-                raise ValueError("QQ 返回的成员身份与发送者不符，操作未执行。")
+                raise ValueError("QQ 群成员标识不符，请在本群重新发送指令。")
             role = field(member, "member_role")
     if role in ("owner", "admin"):
-        return api, "QQ 已识别你为本群" + ("群主" if role == "owner" else "管理员")
+        return api, "已确认你是本群" + ("群主" if role == "owner" else "管理员")
     if role == "member":
-        raise ValueError("只有插件总管理员、本群群主或管理员可以执行此操作。")
+        raise ValueError("仅限总管理员、本群群主或管理员使用。")
     if len(group_entries) == 1 and user in identifiers(group_entries[0].get("gallery_admins")):
-        return api, "你已获得本群手动授权的图库管理权限"
-    raise ValueError(f"{lookup_note}，操作未执行。可私聊机器人发送 /标识，再请机器人管理员将你的用户标识填入本群的「图库管理员」并保存。")
+        return api, "已确认你有本群图库管理权限"
+    raise ValueError(f"{lookup_note}。请在私聊中发送 /标识，再请管理员将你的标识填入本群「图库管理员」。")
 
 
 def file_hashes(file):
@@ -114,16 +131,16 @@ async def chunk_upload(api, path, file, size, name):
     upload = plan["upload_id"]
     parts = sorted(plan.get("parts") or [], key=lambda p: int(p.get("index", p.get("part_index"))))
     if not parts:
-        raise ValueError("QQ 未返回文件上传分片。")
+        raise ValueError("QQ 未返回上传分片，请稍后重试。")
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
         for part in parts:
             url = part.get("presigned_url") or part.get("upload_url")
             if not url or urlsplit(url).scheme != "https":
-                raise ValueError("QQ 未返回有效的 HTTPS 上传地址。")
+                raise ValueError("QQ 文件上传地址无效，请稍后重试。")
             index = int(part.get("index", part.get("part_index")))
             length = min(int(part.get("block_size") or plan["block_size"]), size - file.tell())
             if length <= 0:
-                raise ValueError("QQ 返回的分片大小无效。")
+                raise ValueError("QQ 上传分片大小无效，请重新打包。")
             # Stream this part without allocating the whole ZIP or even a
             # whole platform-sized part in the VPS process.
             checksum = hashlib.md5()
@@ -132,7 +149,7 @@ async def chunk_upload(api, path, file, size, name):
                 while remaining:
                     block = await asyncio.to_thread(file.read, min(remaining, 256 * 1024))
                     if not block:
-                        raise OSError("ZIP 提前结束")
+                        raise OSError("ZIP 文件不完整，请重新打包。")
                     checksum.update(block)
                     remaining -= len(block)
                     yield block
@@ -140,12 +157,12 @@ async def chunk_upload(api, path, file, size, name):
                                    allow_redirects=False) as response:
                 response.raise_for_status()
                 if response.status // 100 != 2:
-                    raise ValueError("QQ 文件分片上传失败。")
+                    raise ValueError("QQ 文件上传失败，请稍后重试。")
             await qq_request(api, "POST", path + "/upload_part_finish", json={
                 "upload_id": upload, "part_index": index, "block_size": str(length),
                 "md5": checksum.hexdigest()})
     if file.tell() != size:
-        raise ValueError("QQ 返回的分片未覆盖整个 ZIP。")
+        raise ValueError("ZIP 文件上传不完整，请稍后重试。")
     return await qq_request(api, "POST", path + "/files", json={
         "upload_id": upload, "file_type": 4, "file_name": name, "srv_send_msg": False})
 
@@ -160,9 +177,9 @@ async def send_archive(api, group, mid, file, size, name, *, dm=None, authorize=
         result = await chunk_upload(api, path, file, size, name)
     info = result.get("file_info")
     if not info:
-        raise ValueError("QQ 未返回文件凭据。")
+        raise ValueError("QQ 未返回文件凭据，请稍后重试。")
     if dm and authorize is None:
-        raise ValueError("未能核实私聊文件接收权限。")
+        raise ValueError("无法确认文件接收权限，请在私聊中重新发送指令。")
     if authorize is not None:
         authorize()
     if dm:
@@ -172,4 +189,4 @@ async def send_archive(api, group, mid, file, size, name, *, dm=None, authorize=
         sent = await api.post_group_message(group_openid=group, msg_id=mid, msg_seq=1,
                                             msg_type=7, media={"file_info": info})
     if not sent or not field(sent, "id"):
-        raise ValueError("QQ 未确认文件消息。")
+        raise ValueError("QQ 未确认文件送达，请查看收件记录。")

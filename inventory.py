@@ -5,6 +5,7 @@ import time
 import os
 import re
 import shutil
+import stat
 import tempfile
 import zipfile
 from collections import Counter
@@ -13,7 +14,7 @@ from pathlib import Path
 from unicodedata import normalize
 
 from .drafts import GroupMember
-from .gallery import Gallery
+from .gallery import IMAGE_FILENAME, Gallery
 from .quota import studio_entries
 
 
@@ -79,7 +80,7 @@ class Inventory:
             if not re.fullmatch("[0-9a-f]{64}",folder.name) or not folder.is_dir():
                 continue
             if folder.is_symlink():
-                raise ValueError("图库含有链接目录，索引未通过核对。")
+                raise ValueError("图库目录含符号链接，请联系管理员检查。")
             gallery = Gallery(self.root, "")
             gallery.path = folder
             with gallery.locked(), self.transaction() as db:
@@ -91,11 +92,11 @@ class Inventory:
                         rel = image.relative_to(base).parts
                         private = len(rel)==4 and rel[0]==".private"
                         if not ((private and re.fullmatch("[0-9a-f]{64}",rel[1])) or len(rel)==2):
-                            raise ValueError("发现未知图库目录结构，已保留原图。")
-                        if not re.fullmatch("[0-9a-f]{64}",rel[-2]) or not re.fullmatch(r"\d+\.png",rel[-1]):
-                            raise ValueError("无法识别原图批次，已停止索引。")
+                            raise ValueError("图库目录结构异常，原图已保留。请联系管理员。")
+                        if not re.fullmatch("[0-9a-f]{64}",rel[-2]) or not IMAGE_FILENAME.fullmatch(rel[-1]):
+                            raise ValueError("无法识别原图批次，请管理员检查目录和文件名。")
                         if any(p.is_symlink() for p in (image,*image.parents) if p.is_relative_to(folder)):
-                            raise ValueError("图库中存在链接，无法安全操作。")
+                            raise ValueError("图库内含符号链接，请联系管理员检查。")
                         markers = list(image.parent.glob(".owner-*"))
                         who = rel[1] if private else ""
                         if not private and len(markers)==1 and re.fullmatch(r"\.owner-[0-9a-f]{64}",markers[0].name):
@@ -108,7 +109,7 @@ class Inventory:
                         count += 1
                 indexed = db.execute("SELECT count(*) FROM picture WHERE scope=?", (folder.name,)).fetchone()[0]
                 if count != indexed or count != sum(1 for _ in base.rglob("*.png")):
-                    raise ValueError("原图数量和索引不符，未执行操作。")
+                    raise ValueError("原图数量与索引不符，请联系管理员检查。")
 
     def select(self, scope=None, who=None, private=None):
         filters, args = [], []
@@ -208,8 +209,10 @@ class Inventory:
         for path,scope,who,private,size,stamp,exact in rows:
             name = name_map[scope,who]
             date = datetime.fromtimestamp(stamp//10**9,timezone(timedelta(hours=8))).strftime("%Y-%m-%d_%H-%M-%S")
-            batch,number = path.split("/")[-2:]
-            filename = f"{date}_{stamp%10**9:09d}_{batch[:12]}_{number}"
+            # Keep the sortable time and batch prefix. The on-disk name carries
+            # the engine for new originals and only the number for older files.
+            batch,original = path.split("/")[-2:]
+            filename = f"{date}_{stamp%10**9:09d}_{batch[:12]}_{original}"
             if not exact:
                 filename = filename[:-4]+"_文件时间.png"
             if scope in studios:
@@ -220,18 +223,29 @@ class Inventory:
             result.append((path,folder+filename,size))
         return single_title, result
 
+    def checked_png(self, path, size):
+        """Recheck snapshot paths at use time, including any backup links."""
+        source = self.root / path
+        if (Path(path).is_absolute() or ".." in Path(path).parts
+                or not IMAGE_FILENAME.fullmatch(source.name)
+                or any(p.is_symlink() for p in (source, *source.parents) if p.is_relative_to(self.root))
+                or not source.resolve().is_relative_to(self.root.resolve())):
+            raise ValueError("原图路径异常，请联系管理员检查。")
+        info = source.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError("原图与备份清单不符，请联系管理员检查。")
+        return source, info
+
     def pack(self, entries):
         if not entries:
-            raise ValueError("图库是空的。")
+            raise ValueError("图库为空。")
         if shutil.disk_usage(self.root).free < sum(row[2]+512 for row in entries)+128*1024**2:
-            raise ValueError("VPS 临时空间不足，原图仍在图库中。")
+            raise ValueError("临时空间不足，原图已保留。请管理员释放磁盘空间后重试。")
         output = tempfile.TemporaryFile(dir=self.root)
         try:
             with zipfile.ZipFile(output,"w",zipfile.ZIP_STORED) as z:
                 for path,name,size in entries:
-                    source = self.root/path
-                    if not source.resolve().is_relative_to(self.root.resolve()) or source.stat().st_size != size:
-                        raise ValueError("备份快照无法核对，原图已保留。")
+                    source, _ = self.checked_png(path, size)
                     z.write(source,name)
             output.seek(0)
             return output

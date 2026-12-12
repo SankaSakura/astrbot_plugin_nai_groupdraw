@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>绘图插件 · 运行状态</title>
+  <link rel="stylesheet" href="./panel.css">
+  <script src="./panel.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div class="title">
+      <svg viewBox="0 0 40 40" class="mark" aria-hidden="true">
+        <rect width="40" height="40" rx="12" fill="currentColor"/>
+        <path fill="#fff" d="M17 8c1.4 7.8 4.2 11 12 13-7.8 1.6-10.6 5-12 12-1.6-7.2-4.3-10.4-12-12 7.7-2 10.4-5.2 12-13Z"/>
+        <path fill="#92f2cf" d="M29 5c.8 4.2 2.2 5.6 6 6.6-3.8.9-5.2 2.4-6 6.4-.8-4-2.3-5.5-6-6.4 3.7-1 5.2-2.4 6-6.6Z"/>
+      </svg>
+      <h1>绘图插件 · 运行状态</h1>
+    </div>
+    <div class="toolbar">
+      <span id="updated" role="status">正在读取状态…</span>
+      <button type="button" id="refresh" disabled>
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6.3M20 5v6h-6"/></svg>刷新
+      </button>
+    </div>
+  </header>
+
+  <section id="notice" aria-live="polite">
+    <div class="loader" aria-hidden="true"></div>
+    <h2 id="notice-title">正在载入面板</h2>
+    <p id="notice-message">正在获取绘图插件的运行状态。</p>
+    <p id="permission" hidden>请在插件配置的「状态面板管理员」中填入自己的 WebUI 登录名，保存后刷新。</p>
+    <p id="fallback" hidden>QQ 总管理员也可私聊发送 <code>/服务器状态</code>。</p>
+  </section>
+
+  <div id="metrics" hidden>
+    <section class="overview" aria-label="插件运行概览">
+      <svg class="landscape" aria-hidden="true" viewBox="0 0 600 200" preserveAspectRatio="xMaxYMid slice">
+        <defs>
+          <linearGradient id="sun" x2="0" y2="1">
+            <stop stop-color="#ffe7ab"/><stop offset="1" stop-color="#ffa78a"/>
+          </linearGradient>
+          <linearGradient id="mist">
+            <stop stop-color="#357f88"/><stop offset="1" stop-color="#9cd9c6"/>
+          </linearGradient>
+        </defs>
+        <g fill="#eefff6">
+          <circle cx="465" cy="20" r="1.3"/><circle cx="293" cy="31" r="1.4"/>
+          <circle cx="541" cy="50" r="1.2"/><circle cx="369" cy="62" r="1.1"/>
+          <path d="m502 31 1.4 5.6L509 38l-5.6 1.4L502 45l-1.4-5.6L495 38l5.6-1.4Z"/>
+        </g>
+        <circle cx="438" cy="80" r="46" fill="url(#sun)"/>
+        <g stroke="#ebffe9" fill="none" opacity=".3">
+          <circle cx="438" cy="80" r="55"/><circle cx="438" cy="80" r="66"/>
+        </g>
+        <path fill="url(#mist)" d="M0 108Q75 55 165 102T352 99Q382 78 420 91T502 80T600 76V200H0Z"/>
+        <path fill="#428990" d="M0 136Q84 110 142 133T288 121Q322 112 399 125T523 106Q572 77 600 84V200H0Z"/>
+        <path fill="#226273" d="M0 140Q94 105 157 136T285 140Q354 107 439 150T600 132V200H0Z"/>
+        <path fill="#144455" d="M0 154Q98 115 197 167T404 169Q511 108 600 116V200H0Z"/>
+        <g fill="none" stroke="#b8f5dd" opacity=".3">
+          <path d="M210 182Q325 230 404 177Q511 116 600 124"/>
+          <path d="M251 199Q325 238 404 185Q511 124 600 132"/>
+          <path d="M370 211Q461 141 600 140M390 209Q484 148 600 148M408 209Q512 150 600 156M428 207Q540 157 600 164"/>
+        </g>
+      </svg>
+      <div class="clock"><h2>插件运行时长</h2><strong id="uptime">—</strong></div>
+      <dl class="summary">
+        <div><dt>排队中</dt><dd id="waiting">—</dd></div>
+        <div><dt>绘图成功</dt><dd id="success">—</dd></div>
+        <div><dt>绘图失败</dt><dd id="failed">—</dd></div>
+      </dl>
+    </section>
+
+    <section class="card resources">
+      <h2 class="section-heading"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>资源使用</h2>
+      <div class="resource-grid">
+        <article>
+          <h3>系统可见内存 <strong id="memory-pct">—</strong></h3>
+          <div class="bar" aria-hidden="true"><span id="memory-bar"></span></div>
+          <p id="memory-used"></p><p id="memory-detail"></p>
+        </article>
+        <article>
+          <h3>容器内存 <strong id="container-pct">—</strong></h3>
+          <div class="bar" aria-hidden="true"><span id="container-bar"></span></div>
+          <p id="container-used"></p><p id="container-detail"></p>
+        </article>
+        <article>
+          <h3>数据盘 <strong id="disk-pct">—</strong></h3>
+          <div class="bar" aria-hidden="true"><span id="disk-bar"></span></div>
+          <p id="disk-used"></p><p id="disk-detail"></p>
+        </article>
+      </div>
+    </section>
+
+    <div class="columns">
+      <section class="card">
+        <h2 class="section-heading"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm-1.5 15 4.5-4 3 3 5-6 5 5M11 9a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>NAI 绘图队列</h2>
+        <dl class="rows">
+          <div><dt>当前状态</dt><dd class="badge" id="NAI-state"></dd></div>
+          <div><dt>排队 / 上限</dt><dd id="NAI-queue"></dd></div>
+        </dl>
+        <p class="hint">绘图成功和失败次数从本次插件启动时开始累计。</p>
+      </section>
+
+      <section class="card">
+        <h2 class="section-heading"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M4 7h5m4 0h7M4 17h8m4 0h4M13.5 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M16.5 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0"/></svg>本地配置</h2>
+        <dl class="rows">
+          <div><dt>NAI</dt><dd id="nai"></dd></div>
+          <div><dt>DeepSeek</dt><dd id="deepseek"></dd></div>
+        </dl>
+        <p class="hint">仅显示本地配置，未检查登录、余额或网络连通性。</p>
+      </section>
+
+      <section class="card">
+        <h2 class="section-heading"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg>NAI 参考图缓存</h2>
+        <div class="stat"><strong id="cache-total"></strong>合计</div>
+        <dl class="rows">
+          <div><dt>有效</dt><dd id="cache-active"></dd></div>
+          <div><dt>已过期</dt><dd id="cache-expired"></dd></div>
+        </dl>
+        <p class="hint">按缓存组统计，成功复用后续存 24 小时。</p>
+      </section>
+
+      <section class="card">
+        <h2 class="section-heading"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M6 4h12q2 0 2 2v13q0 2-2 2H6q-2 0-2-2V6q0-2 2-2ZM8 2v4m8-4v4M4 10h16M9 15l2 2 4-4"/></svg>图库清理</h2>
+        <div class="stat"><strong id="pending"></strong>待办</div>
+        <dl class="rows">
+          <div><dt>未开始</dt><dd id="not-started"></dd></div>
+          <div><dt>倒计时中</dt><dd id="countdown"></dd></div>
+          <div><dt>已到期</dt><dd id="due"></dd></div>
+        </dl>
+      </section>
+    </div>
+    <footer>图库统计仅限 QQ 总管理员私聊发送 <code>/图库统计</code> 查看。</footer>
+  </div>
+</main>
+</body>
+</html>

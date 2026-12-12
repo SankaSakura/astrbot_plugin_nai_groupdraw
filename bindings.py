@@ -42,16 +42,20 @@ class Bindings:
         now = int(time.time())
         db.execute("DELETE FROM dm_command WHERE at < ?", (now-172800,))
         if not db.execute("INSERT OR IGNORE INTO dm_command VALUES (?,?)", (receipt,now)).rowcount:
-            raise ValueError("这条绑定操作已处理。")
+            raise ValueError("已处理这条绑定请求。")
+
+    @staticmethod
+    def member_identity(db, owner, member_openid):
+        previous = db.execute("SELECT dm FROM verified_alias WHERE platform=? AND bot=? AND grp=? AND member=?",
+                              (owner.platform,owner.bot,owner.group,owner.user)).fetchone()
+        return previous[0] if previous else member_openid
 
     def bind(self, owner, member_openid, receipt, blocked):
         with self.transaction() as db:
             self.once(db, receipt)
-            previous = db.execute("SELECT dm FROM verified_alias WHERE platform=? AND bot=? AND grp=? AND member=?",
-                                  (owner.platform,owner.bot,owner.group,owner.user)).fetchone()
-            dm = previous[0] if previous else member_openid
+            dm = self.member_identity(db, owner, member_openid)
             if dm in blocked or (callable(getattr(self, 'independent', None)) and self.independent(db,owner.platform,dm)):
-                raise ValueError("当前账号被禁用或已使用独立画室，不能绑定群。")
+                raise ValueError("账号已停用，无法绑定群。" if dm in blocked else "已开通个人画室，无法绑定群。")
             expires = int(time.time()) + 48*3600
             db.execute("INSERT OR REPLACE INTO dm_binding VALUES (?,?,?,?,?,?,?)",
                        (owner.platform,owner.bot,dm,owner.group,owner.user,expires,secrets.token_hex(12)))

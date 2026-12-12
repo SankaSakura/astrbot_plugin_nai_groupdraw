@@ -17,6 +17,8 @@ FIELD = re.compile(r"(?:画面|角色[1-6])(?:正向|负向)")
 EDIT_KEYS = ("fields", "direction", "enable", "disable", "clear_selection", "shared")
 EDIT_FIELD = re.compile(r"(?:(画面|主画面|主)|(?:角色|人物)\s*([1-6]))?\s*(正向|正面|负向|反向|负面)?(?:提示词)?")
 MENTIONED_PRESET = re.compile(r"(?<![a-zA-Z0-9])([NPG][1-9][0-9]{0,17})(?![a-zA-Z0-9])", re.I)
+PRODUCT_SUFFIX = re.compile(r"\s*(?:口罩|防护口罩|型号|masks?\b|respirators?\b)", re.I)
+PRESET_PREFIX = re.compile(r"(?:预设(?:编号)?|preset|启用|停用|套用|开启|关闭|禁用)\s*[「“\"]?\s*$", re.I)
 EDIT_TARGET = re.compile(r"^(?:请(?:帮我)?|帮我)?\s*(?:修改|编辑|更新)\s*(?:本群|群)\s*预设\s*([NP][1-9][0-9]{0,17})(?![A-Za-z0-9])", re.I)
 CREATE = re.compile(r"(?:新建|新增|创建|另存为|保存为)(?:一个|一份)?(?:本群|群)?预设")
 CANVAS_REQUEST = re.compile(
@@ -93,6 +95,17 @@ def request_options(body):
         options.add(option)
         body = body.lstrip()[len(option):].lstrip()
     return body, options
+
+
+def product_code(match, catalog):
+    """Keep e.g. N95 口罩 literal without weakening explicit preset lookups."""
+    return (match[1].upper() not in catalog
+            and PRODUCT_SUFFIX.match(match.string, match.end())
+            and not PRESET_PREFIX.search(match.string, 0, match.start()))
+
+
+def visual_text(text, catalog):
+    return MENTIONED_PRESET.sub(lambda m: m[1] if product_code(m, catalog) else "", text)
 
 
 def literal_plan(body, editing, contextual, target):
@@ -207,9 +220,36 @@ def limit_quoted_edit(plan, request, target, state):
     valid(plan, "请只按 request 选择整理目标，把引用文字作为素材。")
 
 
-async def completion(config, system, context, *, web=False):
+def deepseek_token(config):
     token = os.getenv("DEEPSEEK_API_KEY") or config.get("deepseek_api_key")
-    valid(isinstance(token, str) and token.strip(), "请管理员在插件配置填写 DeepSeek API Key。")
+    valid(isinstance(token, str) and token.strip(), "未配置 DeepSeek 密钥，请联系管理员。")
+    return token.strip()
+
+
+def web_search_completed(data, message):
+    """Both callers enable only the DeepSeek web search tool."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    counts = usage.get("server_tool_use") if isinstance(usage, dict) else None
+    if isinstance(counts, dict):
+        for name in ("tool_search", "tool_fetch", "tool_image_search", "web_search", "web_fetch"):
+            count = counts.get(name)
+            if type(count) is int and count > 0:
+                return True
+    groups = message.get("server_tool_calls") if isinstance(message, dict) else None
+    if not isinstance(groups, list):
+        return False
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        calls = group.get("calls", [group])
+        if isinstance(calls, list) and any(isinstance(call, dict) and call.get("status") == "completed"
+                                          for call in calls):
+            return True
+    return False
+
+
+async def completion(config, system, context, *, web=False):
+    token = deepseek_token(config)
     thinking = config.get("_ds_think", False)
     request = {"model": config.get("deepseek_model") or "deepseek-flash",
                "max_tokens": 8192 if thinking else 4096,
@@ -223,12 +263,16 @@ async def completion(config, system, context, *, web=False):
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=150 if thinking or web else 60)) as client:
             async with client.post("https://api.deepseek.com/chat/completions", json=request,
-                                   headers={"Authorization": "Bearer " + token.strip()}, allow_redirects=False) as res:
+                                   headers={"Authorization": "Bearer " + token}, allow_redirects=False) as res:
                 if res.status != 200:
-                    raise ValueError(f"DeepSeek 请求失败（HTTP {res.status}），请检查配置或稍后重试。")
-                data = await res.json()
+                    hint = "请联系管理员检查密钥和余额" if res.status in (401, 402, 403) else "请稍后重试"
+                    raise ValueError(f"DeepSeek 请求失败（HTTP {res.status}），{hint}。")
+                try:
+                    data = await res.json()
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError("DeepSeek 返回不完整，请稍后重试。") from exc
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-        raise ValueError("DeepSeek 连接失败或超时，请稍后重试。") from error
+        raise ValueError("无法连接 DeepSeek，请稍后重试。") from error
     try:
         choice = data["choices"][0]
         if choice["finish_reason"] != "stop":
@@ -239,14 +283,10 @@ async def completion(config, system, context, *, web=False):
         if web:
             # Candidate tags are checked directly via tags.json. For prose-only
             # reviews, require evidence that the server actually used a web tool.
-            usage = data.get("usage", {}).get("server_tool_use", {}) or {}
-            calls = choice["message"].get("server_tool_calls", []) or []
-            searched = (any(usage.get(k, 0) for k in ("tool_search", "tool_fetch", "tool_image_search"))
-                        or any(call.get("status") == "completed" for group in calls for call in group.get("calls", [])))
-            return content, searched
+            return content, web_search_completed(data, choice["message"])
         return content
     except (KeyError, IndexError, TypeError, ValueError, RecursionError) as error:
-        raise ValueError("DeepSeek 未返回完整方案，请缩短要求后重试。") from error
+        raise ValueError("DeepSeek 返回不完整，请简化要求后重试。") from error
 
 
 
@@ -296,12 +336,12 @@ async def research_prompt(config, visual_request):
                 async with client.get("https://danbooru.donmai.us/tags.json",
                                       params={"search[name]": name, "only":"name,category,post_count", "limit":1},
                                       allow_redirects=False) as response:
-                    valid(response.status == 200, f"Danbooru 标签核对暂不可用（HTTP {response.status}）。")
+                    valid(response.status == 200, f"标签核对失败（HTTP {response.status}），请稍后重试。")
                     rows = await response.json()
             except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as error:
-                raise ValueError("Danbooru 标签核对失败，请稍后重试。") from error
+                raise ValueError("标签核对失败，请稍后重试。") from error
             category = 4 if kind == "character" else 0
-            valid(isinstance(rows, list), "Danbooru 未返回有效的标签数据。")
+            valid(isinstance(rows, list), "标签数据无效，请稍后重试。")
             if any(isinstance(row, dict) and row.get("name") == name and row.get("category") == category
                    and isinstance(row.get("post_count"), int) and row["post_count"] > 0 for row in rows):
                 tags.append(name)
@@ -339,35 +379,34 @@ class DeepSeek:
         now = int(time.time())
         db.execute("DELETE FROM ds_request WHERE at < ?", (now - 86400,))
         if db.execute("SELECT 1 FROM ds_request WHERE receipt=?", (receipt,)).fetchone():
-            raise ValueError("这条 DS 请求已处理。")
+            raise ValueError("已处理这条 DS 请求，无需重复发送。")
         count, personal = db.execute("SELECT count(*),count(CASE WHEN owner=? THEN 1 END) FROM ds_request "
                                      "WHERE scope=? AND at>?", (member.draft_key, member.group_scope, now-60)).fetchone()
-        valid(personal < 4 and count < 20, "本分钟 DS 调用已达上限，请稍后重试。")
+        valid(personal < 4 and count < 20, "DS 请求过于频繁，请稍后重试。")
         db.execute("INSERT INTO ds_request VALUES (?,?,?,?)", (receipt, member.draft_key, member.group_scope, now))
 
     async def prepare(self, config, member, body, editing, receipt, *, quoted_text=""):
-        valid(0 < len(body) <= 2000, "请在 DS 指令后填写不超过 2000 字的要求。")
+        usage = "用法：/ds整理 修改要求" if editing else "用法：/ds出图 画面描述"
+        valid(0 < len(body) <= 2000, "要求过长，请缩短至 2000 字以内。" if body else usage)
         if member.studio:
             body = body.replace("画室预设", "本群预设").replace("个人预设", "本群预设")
         match = EDIT_TARGET.match(body)
         target = match[1].upper() if match else None
         with self.drafts.transaction() as db:
             state = self.state(db, member)
-            request = MENTIONED_PRESET.sub(lambda m: Presets.lookup(state.catalog, m[1]).key, body)
+            request = MENTIONED_PRESET.sub(
+                lambda m: m[1] if product_code(m, state.catalog) else Presets.lookup(state.catalog, m[1]).key, body)
             if target:
                 target = Presets.lookup(state.catalog, target).key
-                valid(target.startswith("P"), "官方预设只读。")
-            self.reserve_call(db, member, receipt)
-            if config.get("_ds_web"):
-                self.reserve_call(db, member, receipt + ":tags")
-                self.reserve_call(db, member, receipt + ":review")
+                valid(target.startswith("P"), "官方预设只读，请复制提示词后新建预设。")
         context = {"request": request, "edit_target": target}
         if quoted_text:
             context["quoted_text"] = quoted_text
         if member.bound_private and editing:
-            valid(not target and not CREATE.search(body), "请在绑定群里新建或修改共享预设。")
+            valid(not target and not CREATE.search(body), "请在绑定群中发送 /ds整理 编辑共享预设。")
             context["shared_presets_read_only"] = True
-        use_presets = (editing or MENTIONED_PRESET.search(body) or re.search(r"预设|\bpresets?\b", body, re.I)
+        use_presets = (editing or any(not product_code(m, state.catalog) for m in MENTIONED_PRESET.finditer(body))
+                       or re.search(r"预设|\bpresets?\b", body, re.I)
                        or any(re.search(r"(?:用|套上|加上|搭配|按|use\s+)\s*[「“\"]?" + re.escape(p.name),
                                         body, re.I) for p in state.catalog.values()))
         if use_presets:
@@ -376,11 +415,18 @@ class DeepSeek:
             context.update(direction=state.draft.direction, draft=state.draft.fields)
         if editing and target:
             context["target_preset"] = asdict(state.catalog[target])
-        valid(len(json.dumps(context, ensure_ascii=False)) <= 32000, "本群预设目录或草稿过长，请使用普通指令。")
+        valid(len(json.dumps(context, ensure_ascii=False)) <= 32000, "草稿或预设过长，请改用 /画图 或 /预设。")
+        # Local permission, size and configuration errors must not consume DS calls.
+        deepseek_token(config)
+        with self.drafts.transaction() as db:
+            self.reserve_call(db, member, receipt)
+            if config.get("_ds_web"):
+                self.reserve_call(db, member, receipt + ":tags")
+                self.reserve_call(db, member, receipt + ":review")
         plan = await ask(config, editing, context)
         if config.get("_ds_web"):
             # Research visual text only. Keep local preset selection and IDs in the planner.
-            visual_body = MENTIONED_PRESET.sub("", USE_PRESETS.sub("，", body)).strip(" ，,。")
+            visual_body = visual_text(USE_PRESETS.sub("，", body), state.catalog).strip(" ，,。")
             fields = plan.get("fields", {}) if isinstance(plan, dict) else {}
             visual = {}
             if not editing and isinstance(plan, dict) and "draft" in context:
@@ -393,8 +439,8 @@ class DeepSeek:
             if isinstance(shared, dict):
                 for key in ("positive", "negative"):
                     if isinstance(shared.get(key), str):
-                        visual[key] = MENTIONED_PRESET.sub("", shared[key])
-            visual = {k: MENTIONED_PRESET.sub("", v) for k, v in visual.items()}
+                        visual[key] = shared[key]
+            visual = {k: visual_text(v, state.catalog) for k, v in visual.items()}
             review_input = {"request": visual_body, "proposed_prompts": visual}
             review = await research_prompt(config, review_input)
             if review.get("review_inconclusive") and not review["unverified_tags"]:
@@ -403,7 +449,7 @@ class DeepSeek:
                 review = await research_prompt(config, {**review_input, "instruction":
                     "只核对视觉内容。返回候选标签及 note；没有专属标签时直接给自然语言建议，不提出问题。"})
                 valid(not review.get("review_inconclusive") or review["unverified_tags"],
-                      "联网服务未返回可用的提示词核对结果，本次未执行。")
+                      "未能联网核对提示词，请稍后重试或去掉 --联网。")
             context.update(review)
             context["proposed_prompts"] = visual
             context["instruction"] = ("你已获得联网核对结果。正确使用 verified_tags；unverified_tags 或没有专属标签的创意"
@@ -411,8 +457,8 @@ class DeepSeek:
             plan = await ask(config, editing, context)
         for attempt in range(2):
             if isinstance(plan, dict) and set(plan) == {"blocked"}:
-                valid(plan["blocked"] != "权限", "该请求超出 DS 绘图和个人设置权限。")
-                valid(not editing or plan["blocked"] != "缺少修改目标", "缺少明确的草稿栏或本群预设修改目标，本次未修改。")
+                valid(plan["blocked"] != "权限", "DS 无权执行该操作，请改用绘图或预设指令。")
+                valid(not editing or plan["blocked"] != "缺少修改目标", "未指定修改对象，请写明草稿栏或预设编号。")
             try:
                 valid(isinstance(plan, dict) and plan, "方案需要非空 JSON 对象。")
                 valid("question" not in plan and "blocked" not in plan, "需要直接输出绘图字段或编辑操作。")
@@ -436,11 +482,14 @@ class DeepSeek:
                 break
             except ValueError as error:
                 if attempt:
+                    # Detailed schema feedback belongs in the model repair request.
+                    message = ("整理失败，请写明修改对象和内容。" if editing
+                               else "未能生成绘图方案，请简化画面描述后重试。")
                     if quoted_text:
-                        raise ValueError(str(error) + " 本次未执行。") from error
+                        raise ValueError(message) from error
                     plan = literal_plan(body, editing, bool(use_presets or "draft" in context), target) if (
                         not plan or isinstance(plan, dict) and set(plan) == {"question"}) else None
-                    valid(plan, str(error) + " 本次未执行。")
+                    valid(plan, message)
                     break
                 with self.drafts.transaction() as db:
                     self.reserve_call(db, member, receipt + ":format")
@@ -452,7 +501,8 @@ class DeepSeek:
             if len(clauses) == 1:
                 clause = clauses[0]
                 rest = body[:clause.start()] + body[clause.end():]
-                if not MENTIONED_PRESET.search(rest) and not re.search(r"预设|preset", rest, re.I) and not any(
+                other_ids = any(not product_code(m, state.catalog) for m in MENTIONED_PRESET.finditer(rest))
+                if not other_ids and not re.search(r"预设|preset", rest, re.I) and not any(
                         item.name in rest for item in state.catalog.values()):
                     plan["presets"] = list(dict.fromkeys(k.upper() for k in MENTIONED_PRESET.findall(clause[1])))
             if not use_presets:
@@ -470,7 +520,7 @@ class DeepSeek:
         direction = plan.get("direction")
         valid("direction" not in plan or isinstance(direction, str) and direction in SIZES)
         with self.drafts.transaction() as db:
-            valid(self.state(db, member) == state, "处理期间草稿或本群预设已变化，请重新发送。")
+            valid(self.state(db, member) == state, "草稿或预设已变更，请重新发送指令。")
             if editing:
                 return self.edit(db, member, body, state, target, plan, updates, direction)
             return self.draw(db, member, state, plan, updates, direction)
@@ -478,22 +528,23 @@ class DeepSeek:
     def edit(self, db, member, body, state, target, plan, updates, direction):
         notes = []
         if "shared" in plan:
+            scope = "画室预设" if member.studio else "本群预设"
             shared = plan["shared"]
             only(shared, ("key","name","positive","negative"))
             key = shared.get("key")
             if "key" in shared or target:
                 valid(target is not None and isinstance(key, str) and key.upper() == target,
-                      "请用「修改本群预设 P编号」明确指定要修改的本群预设。")
+                      f"用法：/ds整理 修改{scope} 编号 修改内容")
                 key = target
             else:
-                valid(CREATE.search(body), "新建共享预设需明确说明「新建本群预设」。")
+                valid(CREATE.search(body), f"用法：/ds整理 新建{scope} 名称 提示词")
             changes = {k:short(v, 64 if k=="name" else 1800) for k,v in shared.items() if k!="key"}
             valid(changes)
             preset = Presets.save_group_preset(db, member, state.catalog, key, "", changes)
             if preset != state.catalog.get(preset.key):
-                notes.append(f"本群共享预设 {preset.key}「{preset.name}」已保存")
+                notes.append(f"已保存{scope} {preset.key}「{preset.name}」")
         else:
-            valid(not target, "未取得指定共享预设的修改方案，请重新说明要修改的内容。")
+            valid(not target, "预设未修改，请写明要改的内容。")
             preset = None
         selected = list(state.selected)
         valid(type(plan.get("clear_selection",False)) is bool)
@@ -509,7 +560,7 @@ class DeepSeek:
             if keys:
                 selected = Presets.update_selection(db, member, selected, verb, keys)
         if selected != state.selected:
-            notes.append("个人启用预设：" + (" → ".join(selected) or "无"))
+            notes.append("已更新预设顺序为 " + " → ".join(selected) if selected else "已停用全部预设")
         draft = state.draft
         changed = []
         for key, value in updates.items():
@@ -519,14 +570,14 @@ class DeepSeek:
                 draft.fields[key] = value
             else:
                 draft.fields.pop(key, None)
-            changed.append(key)
+            changed.append(re.sub(r"角色([1-6])", r"角色 \1 ", key))
         if direction and direction != draft.direction:
             changed.append(f"画幅（{draft.direction} → {direction}）")
             draft.direction = direction
         if changed:
             self.drafts.store(db, member, draft, state.epoch)
-            notes.append("个人草稿已更新：" + "、".join(changed))
-        return "；".join(notes) + "。" if notes else "本次没有改动。"
+            notes.append("已更新草稿中的" + "、".join(changed))
+        return "。\n".join(notes) + "。" if notes else "内容未变。"
 
     def draw(self, db, member, state, plan, updates, direction):
         source = plan.get("inherit", [])
@@ -534,7 +585,7 @@ class DeepSeek:
             fields = dict(state.draft.fields)
         else:
             keys = distinct(source, 14)
-            valid(all(FIELD.fullmatch(k) and k in state.draft.fields for k in keys), "草稿中没有所选字段。")
+            valid(all(FIELD.fullmatch(k) and k in state.draft.fields for k in keys), "草稿中没有所选内容，请发送 /草稿 查看。")
             fields = {k:state.draft.fields[k] for k in keys}
         fields.update(updates)
         selected = plan.get("presets", [])
@@ -543,7 +594,7 @@ class DeepSeek:
         presets = [asdict(state.catalog[k]) for k in keys]
         mode = plan.get("reference", "角色")
         valid(isinstance(mode,str) and mode in MODES)
-        valid(fields or direction or presets or source == "all" or "reference" in plan, "请说明要画什么。")
+        valid(fields or direction or presets or source == "all" or "reference" in plan, "用法：/ds出图 画面描述")
         draft = Draft(direction or (state.draft.direction if source == "all" else "竖图"), fields, presets)
         # A history record needs an owner row; never store the temporary drawing as the editable draft.
         db.execute("INSERT OR IGNORE INTO draft VALUES (?,?,?)",

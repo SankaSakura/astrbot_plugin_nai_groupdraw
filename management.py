@@ -4,6 +4,7 @@ import re
 import secrets
 import time
 
+from .admin_menu import GROUP_USAGE, STUDIO_USAGE
 from .bindings import Binding
 from .drafts import GroupMember
 from .menu import identifiers
@@ -16,14 +17,34 @@ def operator(config):
 
 
 def studio_entry(platform, dm):
-    return {"__template_key": "studio", "user_id": dm, "platform": platform, "nickname": "", "limit": ""}
+    return {"__template_key": "studio", "user_id": dm, "platform": platform, "nickname": "",
+            "limit": ""}
+
+
+def display_cap(entry):
+    return str(entry.get("limit", "")).strip() or "默认"
+
+
+def cap_summary(entry):
+    return f"NAI 上限 {display_cap(entry)}"
+
+
+def studio_list(config, platform) -> str:
+    """List configured studios for this bot, without mixing in group grants."""
+    entries = studio_entries(config.get("groups", []), platform)
+    lines = [f"个人画室 · {len(entries)} 个（近 24 小时）"]
+    for entry in entries:
+        name = entry.get("nickname") or "未命名"
+        lines.append(f"{name} {entry['user_id'].strip()}　{cap_summary(entry)}")
+    lines.extend(["", "发送 /画室管理 调整额度或授权。"])
+    return "\n".join(lines)
 
 
 def configured_cap(value):
     if value == "默认":
         return ""
     if not re.fullmatch(r"[0-9]{1,8}", value):
-        raise ValueError("额度请填非负整数或「默认」。")
+        raise ValueError("额度格式有误，请填 1 至 8 位非负整数或「默认」。")
     return value
 
 
@@ -96,8 +117,8 @@ class Accounts:
             save_entries(config, [entry for entry in entries if entry not in matches])
         status, _ = self.status(platform, dm, config)
         if status == "pending":
-            return "已授权。请对方私聊发送 /开通画室，立即解除原绑定并切换。"
-        return "已开通个人画室。" if enable else "已冻结个人画室，原有数据保留。"
+            return "已授权。请对方在私聊中发送 /开通画室，切换后将解除原群绑定。"
+        return "已开通个人画室。" if enable else "已冻结个人画室，原数据已保留。"
 
     def studio(self, platform, dm, config):
         status,revision = self.status(platform,dm,config)
@@ -108,67 +129,77 @@ class Accounts:
         with self.tx() as db:
             status, _ = self.state(db, platform, dm, config)
             if status not in ("pending", "on"):
-                raise ValueError("尚未获准使用独立画室。")
+                raise ValueError("个人画室未授权，请联系总管理员。")
             bindings.once(db,receipt)
             db.execute("DELETE FROM dm_binding WHERE platform=? AND dm=?", (platform,dm))
             if status == "pending":
                 db.execute("UPDATE studio SET status='on',revision=? WHERE platform=? AND dm=?",
                            (secrets.token_hex(8), platform, dm))
-        return "已启用独立个人画室，原群绑定已解除，旧图仍归原群。"
+        return "已启用个人画室，原群绑定已解除。"
 
     def manage(self, platform, body, config):
         args = body.split()
         groups = config.get("groups",[])
         if not args:
-            lines = [f"{g.get('nickname') or '未命名'} {g['group_id']}　上限 {g.get('limit') or '默认'}" for g in groups
-                     if isinstance(g, dict) and g.get("__template_key", "group") == "group" and g.get("group_id")]
-            for entry in studio_entries(groups, platform):
-                cap = str(entry.get("limit", "")).strip() or "默认"
-                lines.append(f"个人画室　{entry['user_id'].strip()}　{entry.get('nickname') or ''}　上限 {cap}")
-            return "\n".join(lines+["/群管理 添加 群标识 上限或默认 群备注（可省略）",
-                                    "/群管理 额度 群标识 上限或默认","/群管理 备注 群标识 新备注",
-                                    "/群管理 授权 私聊用户标识","/群管理 撤销 私聊用户标识",
-                                    "/群管理 个人额度 私聊用户标识 上限或默认"])
+            listed = [g for g in groups if isinstance(g, dict) and
+                      g.get("__template_key", "group") == "group" and g.get("group_id")]
+            lines = [f"白名单群 · {len(listed)} 个（近 24 小时）"]
+            for entry in listed:
+                name = entry.get("nickname") or "未命名"
+                lines.append(f"{name} {entry['group_id']}　{cap_summary(entry)}")
+            lines.extend(["", "NAI 上限填 0 暂停，填「默认」恢复默认上限。"])
+            return "\n".join(lines)
         if len(args)==2 and args[0] in ("授权","撤销"):
             if args[1]==operator(config):
-                raise ValueError("总管理员默认拥有独立画室。")
+                raise ValueError("总管理员的个人画室无需授权，也无法撤销。")
             return self.grant(platform,args[1],args[0]=="授权",config)
-        if args[0] == "个人额度":
+        action = args[0].upper()
+        if action in ("授权", "撤销"):
+            raise ValueError(f"用法：{STUDIO_USAGE[action]}")
+        if action == "个人额度":
             if len(args) != 3:
-                raise ValueError("用法：/群管理 个人额度 私聊用户标识 上限或默认")
+                raise ValueError(f"用法：{STUDIO_USAGE['额度']}")
             dm, value = args[1:]
             updated = [dict(entry) if isinstance(entry, dict) else entry for entry in groups]
             matches = studio_entries(updated, platform, dm)
             if not matches:
                 if dm == operator(config):
-                    raise ValueError("总管理员默认使用个人画室默认上限。如需单独设限，请在 WebUI 添加本人的个人画室条目。")
-                raise ValueError("此人尚未加入个人画室白名单，请先授权。")
+                    raise ValueError("请先在 WebUI 中添加总管理员的个人画室。")
+                raise ValueError(f"个人画室未授权，请先发送 /画室管理 授权 {dm}。")
             if len(matches) > 1:
-                raise ValueError("此人有多条适用的画室配置，请在 WebUI 中只保留一条。")
+                raise ValueError("个人画室配置重复，请在 WebUI 中只保留一条。")
             matches[0]["limit"] = configured_cap(value)
             save_entries(config, updated)
-            return f"已保存 {dm} 的个人画室上限：{value}。"
-        if len(args)<3 or args[0] not in ("添加","额度","备注"):
-            raise ValueError("发送 /群管理 查看用法。")
-        action,group,value = args[:3]
+            return f"已将 {dm} 的画室 NAI 上限设为 {value}。"
+        if len(args)<3 or action not in ("添加","额度","备注"):
+            raise ValueError(f"用法：{GROUP_USAGE.get(action, '/群管理')}")
+        group,value = args[1:3]
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",group):
-            raise ValueError("请填写群内 /标识 提供的群标识。")
+            raise ValueError("群标识有误，请在群内发送 /标识。")
         updated = [dict(g) if isinstance(g, dict) else g for g in groups]
         matches = matching_groups({"groups": updated}, group)
         if action=="添加" and not matches:
-            g = {"__template_key":"group","group_id":group,"nickname":" ".join(args[3:]),"limit":"","gallery_admins":""}
+            g = {"__template_key":"group","group_id":group,"nickname":" ".join(args[3:]),
+                 "limit":"","gallery_admins":""}
             updated.append(g)
         elif action!="添加" and len(matches)==1:
             g = matches[0]
         else:
-            raise ValueError("请核对群标识，确保该群只有一条配置。")
-        previous = g.get("limit") or "默认"
+            raise ValueError("本群未加入绘图白名单。" if not matches else
+                             "本群已加入绘图白名单。" if len(matches) == 1 else
+                             "本群配置重复，请在绘图白名单中只保留一条。")
+        previous = display_cap(g)
         if action=="备注":
             g["nickname"] = " ".join(args[2:])[:80]
         else:
             g["limit"] = configured_cap(value)
         save_entries(config, updated)
-        return f"已保存「{g.get('nickname') or group}」 {group}，24 小时上限 {previous} → {g['limit'] or '默认'}。"
+        name = f"「{g.get('nickname') or group}」"
+        return {
+            "添加": f"已将{name}加入绘图白名单，{cap_summary(g)}。",
+            "备注": f"已将群 {group} 的备注改为{name}。",
+            "额度": f"已调整{name}的 NAI 上限，{previous} → {display_cap(g)}。",
+        }[action]
 
     def history(self, platform, dm, body, now):
         with self.tx() as db:
@@ -177,11 +208,11 @@ class Accounts:
                 ids = [r[0] for r in db.execute("SELECT id FROM recipe")]
                 token = secrets.token_hex(6)
                 db.execute("INSERT INTO history_clear VALUES (?,?,?,?,?)",(token,platform,dm,json.dumps(ids),now+300))
-                return f"将清除 {len(ids)} 条提示词和重画记录。五分钟内发送 /清空全部记录 确认 {token}"
+                return f"将永久清除全部 {len(ids)} 条提示词和重画记录。请在 5 分钟内发送以下指令确认。\n/清空全部记录 确认 {token}"
             row = db.execute("SELECT ids FROM history_clear WHERE token=? AND platform=? AND dm=?",
                              (body.removeprefix("确认 "),platform,dm)).fetchone()
             if not body.startswith("确认 ") or not row:
-                raise ValueError("确认已失效。")
+                raise ValueError("确认已失效，请重新发送 /清空全部记录。")
             count = 0
             for ident in json.loads(row[0]):
                 db.execute("INSERT INTO cleared_recipe SELECT id,group_scope,owner,private FROM recipe WHERE id=?",(ident,))

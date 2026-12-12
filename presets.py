@@ -40,12 +40,12 @@ def parse_fields(lines):
             label, value = match.groups()
             current = "name" if label in ("昵称", "名称") else ("positive" if "正" in label else "negative")
             if current in fields:
-                raise ValueError("同一栏出现了两次，请合并后再发送。")
+                raise ValueError(f"「{label}」重复，请合并后重发。")
             fields[current] = value
         elif current in ("positive", "negative"):
             fields[current] += "\n" + line
         elif line.strip():
-            raise ValueError("请另起一行填写「正向：…」或「反向：…」。")
+            raise ValueError("请另起一行填写「正向：提示词」或「反向：提示词」。")
     return {k: v.strip() for k, v in fields.items()}
 
 
@@ -63,6 +63,14 @@ class Presets:
             if "id" in columns:
                 self.migrate_numbers(db, assigned="local_no" in columns)
                 db.execute("DROP TABLE group_preset_before_local_numbers")
+            # Issued P numbers remain visible on old QQ cards after deletion.
+            # Seed existing scopes once and never roll their counters back.
+            db.execute("CREATE TABLE IF NOT EXISTS group_preset_sequence ("
+                       "scope TEXT PRIMARY KEY, last_no INTEGER NOT NULL CHECK(last_no > 0))")
+            db.execute("INSERT INTO group_preset_sequence(scope,last_no) "
+                       "SELECT scope,MAX(local_no) FROM group_preset GROUP BY scope "
+                       "ON CONFLICT(scope) DO UPDATE SET last_no=excluded.last_no "
+                       "WHERE excluded.last_no>group_preset_sequence.last_no")
 
     @staticmethod
     def migrate_numbers(db, *, assigned):
@@ -121,56 +129,71 @@ class Presets:
             catalog = self.catalog(db, member)
             selected = self.selection(db, member)
             page = 1
+            notice = ""
+            if not arg and (verb == "详情" or (verb == "删除" and member.studio)):
+                raise ValueError(f"用法：/预设 {verb} 编号")
             if verb=="删除" and member.studio:
                 preset = self.lookup(catalog,arg)
                 if preset.key in OFFICIAL:
-                    raise ValueError("官方预设只读。")
+                    raise ValueError("官方预设不能删除，请选择自建预设。")
                 self.update_selection(db,member,selected,"停用",[preset.key])
                 db.execute("DELETE FROM group_preset WHERE scope=? AND local_no=?",(member.group_scope,preset.key[1:]))
-                return self.panel(self.catalog(db,member),self.selection(db,member),1)
+                return self.panel(self.catalog(db,member),self.selection(db,member),1,
+                                  studio=True, notice=f"已删除预设 {preset.key}「{preset.name}」。")
             if verb in ("新建", "修改"):
                 if member.bound_private:
-                    raise ValueError("请在绑定群里新建或修改共享预设。")
+                    raise ValueError(f"请在绑定群中发送 /预设 {verb}。")
+                if verb == "修改" and not arg:
+                    raise ValueError("用法：/预设 修改 编号\n正向：新提示词")
                 changes = parse_fields(lines[1:])
                 preset = self.save_group_preset(db, member, catalog, arg if verb == "修改" else None, arg, changes)
-                return self.detail(preset, selected)
+                return self.detail(preset, selected, verb=verb if preset != catalog.get(preset.key) else "")
             if len(lines) > 1:
-                raise ValueError("请每次发送一条预设指令。")
+                raise ValueError("每次只能发送一条预设指令，请分开发送。")
             if verb == "详情":
                 return self.detail(self.lookup(catalog, arg), selected, private=member.bound_private)
             if verb in ("启用", "停用", "全关"):
                 keys = [self.lookup(catalog, k).key for k in re.split(r"[\s,，]+", arg) if k]
                 if (verb == "全关" and keys) or (verb != "全关" and not keys):
-                    raise ValueError("用法：/预设 启用 N2 N5、/预设 停用 N5 或 /预设 全关。")
+                    raise ValueError("用法：/预设 全关" if verb == "全关" else f"用法：/预设 {verb} 编号")
                 selected = self.update_selection(db, member, selected, verb, keys)
+                notice = f"已{verb}预设 " + "、".join(dict.fromkeys(keys)) + "。" if keys else "已停用全部预设。"
                 if keys:
                     page = list(catalog).index(keys[-1]) // 4 + 1
             elif verb:
                 if arg or not re.fullmatch(r"[1-9][0-9]{0,8}", verb):
-                    raise ValueError("发送 /预设 打开列表，或用 /预设 详情 编号 查看内容。")
+                    if verb == "删除":
+                        raise ValueError("仅可在个人画室删除自建预设。")
+                    raise ValueError("预设指令无效，请发送 /预设 查看列表。")
                 page = int(verb)
-            return self.panel(catalog, selected, page, private=member.bound_private)
+            return self.panel(catalog, selected, page, private=member.bound_private,
+                              studio=member.studio, notice=notice)
 
     @staticmethod
     def save_group_preset(db, member, catalog, key, name, changes):
         if member.bound_private:
-            raise ValueError("请在绑定群里新建或修改共享预设。")
+            raise ValueError("请在绑定群中编辑共享预设。")
         if key is None:
             preset = Preset("", name, "", "")
         else:
             preset = Presets.lookup(catalog, key)
             if preset.key in OFFICIAL:
-                raise ValueError("官方预设只读。可用 /预设 新建 另存为本群预设。")
+                raise ValueError("官方预设只读，请复制提示词后新建预设。")
         preset = replace(preset, **changes)
         if not preset.name or not (preset.positive or preset.negative):
-            raise ValueError("请填写预设昵称，以及至少一栏正向或反向提示词。")
+            if key is None:
+                raise ValueError("用法：/预设 新建 昵称\n正向：提示词\n反向：提示词\n正向、反向至少填一项。")
+            raise ValueError("请填写昵称，正向、反向提示词至少填一项。")
         if any(p.name == preset.name and p.key != preset.key for p in catalog.values()):
-            raise ValueError("本群已有同名预设，请换一个昵称。")
+            raise ValueError("预设名称已存在，请换个名称。")
         if preset.key:
             db.execute("UPDATE group_preset SET name=?,positive=?,negative=? WHERE scope=? AND local_no=?",
                        (preset.name, preset.positive, preset.negative, member.group_scope, preset.key[1:]))
         else:
-            number, = db.execute("SELECT COALESCE(MAX(local_no),0)+1 FROM group_preset WHERE scope=?",
+            # Manual and DS creation share this transaction with the preset insert.
+            db.execute("INSERT INTO group_preset_sequence(scope,last_no) VALUES (?,1) "
+                       "ON CONFLICT(scope) DO UPDATE SET last_no=last_no+1", (member.group_scope,))
+            number, = db.execute("SELECT last_no FROM group_preset_sequence WHERE scope=?",
                                  (member.group_scope,)).fetchone()
             db.execute("INSERT INTO group_preset(scope,local_no,name,positive,negative) VALUES (?,?,?,?,?)",
                        (member.group_scope, number, preset.name, preset.positive, preset.negative))
@@ -186,7 +209,7 @@ class Presets:
         elif verb == "全关":
             selected = []
         else:
-            raise ValueError("未知预设操作。")
+            raise ValueError("预设操作无效，请发送 /预设 查看列表。")
         db.execute("INSERT OR REPLACE INTO preset_selection VALUES (?,?)",
                    (member.draft_key, json.dumps(selected)))
         return selected
@@ -195,15 +218,15 @@ class Presets:
     def lookup(catalog, key):
         preset = catalog.get(key.upper())
         if not preset:
-            raise ValueError("本群没有这个预设编号。发送 /预设 查看列表。")
+            raise ValueError("未找到该预设，请发送 /预设 核对编号。")
         return preset
 
     @staticmethod
-    def detail(preset, selected, private=False):
+    def detail(preset, selected, private=False, verb=""):
         enabled = preset.key in selected
         action = "停用" if enabled else "启用"
-        title = f"{preset.key} · {preset.name}"
-        status = f"你在本群：{'已启用' if enabled else '未启用'}"
+        title = (f"已{verb}预设 {preset.key}「{preset.name}」。" if verb else f"{preset.key} · {preset.name}")
+        status = "已启用" if enabled else "未启用"
         plain = [title]
         md = [markdown_text(title)]
         for label, value in (("正向", preset.positive), ("反向", preset.negative)):
@@ -216,16 +239,19 @@ class Presets:
         return "\n".join(plain + [status]), "\n\n".join(md + [status]), [row]
 
     @staticmethod
-    def panel(catalog, selected, page, private=False):
+    def panel(catalog, selected, page, private=False, *, studio=False, notice=""):
         total = (len(catalog) + 3) // 4
         if page > total:
-            raise ValueError(f"预设只有 {total} 页。")
-        lines = [f"本群预设 · {page}/{total}", "我的拼接顺序：" +
-                 (" → ".join(catalog[k].name for k in selected) or "未启用")]
+            raise ValueError(f"预设共 {total} 页，请发送 /预设 页码 查看。")
+        title = "画室预设" if studio else "本群预设"
+        lines = [notice] if notice else []
+        lines.append(f"{title} · {page}/{total}")
+        lines.append("启用顺序：" + " → ".join(selected) if selected else "未启用预设")
         rows = []
         for p in list(catalog.values())[(page-1)*4:page*4]:
             action = "停用" if p.key in selected else "启用"
-            lines.append(f"{p.key} · {p.name}（{'官方' if p.key in OFFICIAL else '本群'}）")
+            source = "官方" if p.key in OFFICIAL else "自建" if studio else "共享"
+            lines.append(f"{p.key} · {p.name}（{source}）")
             rows.append([(action + " " + p.key, f"/预设 {action} {p.key}"),
                          ("详情 " + p.key, f"/预设 详情 {p.key}")])
         nav = [("新建预设", "/预设 新建 我的画风\n正向：\n反向："), ("全关", "/预设 全关")]
